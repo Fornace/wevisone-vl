@@ -247,12 +247,13 @@ class WeVisOneRuntime:
         t0 = time.perf_counter()
         torch.set_num_threads(12)
         target_device = self._resolve_device(device)
+        eff_max_pixels = min(max_pixels, 64 * 32 * 32)
         self.engine = WeVisOneVL(
             model_path,
             device=target_device.type,
             dtype=dtype,
             min_pixels=min_pixels,
-            max_pixels=max_pixels,
+            max_pixels=eff_max_pixels,
         )
         model_dtype = getattr(torch, dtype)
         self.engine.dtype = model_dtype

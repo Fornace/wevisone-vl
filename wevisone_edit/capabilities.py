@@ -334,9 +334,10 @@ def analyze_relocated_decision(
     """
     rt = runtime or get_runtime()
     w, h = decision_img.size
+    vlm_side = 256
     vlm_img = (
-        decision_img.resize((384, 384), Image.Resampling.BILINEAR)
-        if (w > 384 or h > 384)
+        decision_img.resize((vlm_side, vlm_side), Image.Resampling.BILINEAR)
+        if (w > vlm_side or h > vlm_side)
         else decision_img
     )
 
@@ -429,9 +430,21 @@ def analyze_relocated_decision(
             if abs(dy) > 10:
                 kp_tilt = -math.degrees(math.atan2(dx, dy))
 
-    # Fuse bottle PCA tilt and label PCA tilt (weighted toward bottle major axis which has longer baseline)
-    fused_tilt = 0.55 * bottle_tilt + 0.45 * label_tilt
-    if kp_tilt is not None:
+    bh = max(1, bottle_box[3] - bottle_box[1])
+    bw = max(1, bottle_box[2] - bottle_box[0])
+    lh = label_box[3] - label_box[1]
+    if lh < 0.22 * bh or abs(label_tilt - bottle_tilt) > 25.0:
+        fused_tilt = bottle_tilt
+        if lh < 0.22 * bh:
+            label_box = (
+                int(bottle_box[0] + 0.14 * bw),
+                int(bottle_box[1] + 0.40 * bh),
+                int(bottle_box[2] - 0.14 * bw),
+                int(bottle_box[1] + 0.78 * bh),
+            )
+    else:
+        fused_tilt = 0.55 * bottle_tilt + 0.45 * label_tilt
+    if kp_tilt is not None and abs(kp_tilt - fused_tilt) <= 25.0:
         fused_tilt = 0.75 * fused_tilt + 0.25 * kp_tilt
 
     return DecisionPerception(
