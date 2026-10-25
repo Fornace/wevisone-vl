@@ -24,7 +24,7 @@ from typing import Any, Optional
 import numpy as np
 from PIL import Image
 
-from .runtime import WeVisOneRuntime, get_runtime
+from .runtime import WeVisOneRuntime, get_runtime, parse_predictions
 
 
 _PCA_SAMPLE_BUDGET = 256 * 256
@@ -334,16 +334,34 @@ def analyze_relocated_decision(
     """
     rt = runtime or get_runtime()
     w, h = decision_img.size
+    vlm_img = (
+        decision_img.resize((384, 384), Image.Resampling.BILINEAR)
+        if (w > 384 or h > 384)
+        else decision_img
+    )
 
     mat_res = rt.predict(
-        decision_img,
+        vlm_img,
         task="matting",
         query=query,
         decode_matting=True,
         fast_s2=fast_s2,
-        max_new_tokens=96,
+        max_new_tokens=64,
         use_cache_store=False,
     )
+    if (w, h) != vlm_img.size:
+        if mat_res.masks:
+            mat_res.masks = [
+                np.asarray(
+                    Image.fromarray(np.clip(m * 255.0, 0, 255).astype(np.uint8), mode="L").resize(
+                        (w, h), Image.Resampling.BILINEAR
+                    ),
+                    dtype=np.float32,
+                )
+                / 255.0
+                for m in mat_res.masks
+            ]
+        mat_res.predictions = parse_predictions(mat_res.response, w, h)
 
     bottle_alpha = np.zeros((h, w), dtype=np.float32)
     label_alpha = np.zeros((h, w), dtype=np.float32)

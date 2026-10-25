@@ -241,7 +241,7 @@ class WeVisOneRuntime:
         device: Optional[str] = None,
         dtype: str = "bfloat16",
         min_pixels: int = 16 * 32 * 32,
-        max_pixels: int = 64 * 32 * 32,
+        max_pixels: int = 128 * 32 * 32,
         prefix_cache_entries: int = DEFAULT_PREFIX_CACHE_ENTRIES,
     ) -> None:
         t0 = time.perf_counter()
@@ -254,7 +254,7 @@ class WeVisOneRuntime:
             min_pixels=min_pixels,
             max_pixels=max_pixels,
         )
-        model_dtype = torch.float32 if target_device.type == "cpu" else getattr(torch, dtype)
+        model_dtype = getattr(torch, dtype)
         self.engine.dtype = model_dtype
         self.engine.model.to(device=target_device, dtype=model_dtype).eval()
         self.engine.mask_decoder.to(device=target_device, dtype=torch.float32).eval()
