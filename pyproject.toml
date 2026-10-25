@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wevisone-vl"
+version = "0.2.0"
+description = "Accelerated Apple Silicon runtime and multi-capability editing engine for WeVisOne-VL"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "Pillow>=10.0",
+    "torch>=2.2",
+    "transformers>=4.57.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["wevisone_vl*", "wevisone_edit*"]
