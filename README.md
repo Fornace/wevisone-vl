@@ -47,3 +47,14 @@ python3 -m wevisone_vl.fast_mask_decoder
 # Run the end-to-end capabilities benchmark
 python3 benchmarks/bench_capabilities.py
 ```
+
+## Native text grounding producer (`native/`)
+
+`wevisone-ground` answers one question in native code: image plus free text in, referring box in source-image pixels out. It runs the released WeVisOne-VL-2B weights (text tower, vision tower, deepstack mergers) converted losslessly to GGUF BF16, through the installed llama.cpp runtime (`libllama` plus `libmtmd`, pinned `0.7.0` build 11669 commit `620d2225c`). No Python inference, no stock Qwen substitute, no new kernels.
+
+```bash
+wevisone-ground --image SRC --select "the front paper label on the bottle" \
+    --model-ref ~/Models/wevisone-vl-2b-current
+```
+
+Stdout is one JSON object with `xyxy_px` in source pixels, source dimensions, model identity, digests, runtime identity, sampling record and timings; stderr carries logs; failures exit nonzero with a JSON error object. Weights resolve through `native.json` in the model reference, so the consumer passes a model reference and never a machine path. See `native/README.md` for the pinned WeVis semantics, conversion steps and verification results.
