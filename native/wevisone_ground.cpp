@@ -12,11 +12,19 @@
 //   * <ref>..</ref><box><x1><y1><x2><y2></box>, bins 0..1000 of the image the model saw
 //   * vision budget min_pixels 16384 / max_pixels 524288
 //
+// Two metadata sources, and only these:
+//   * generation.json (canonical, released): temperature, do_sample, repetition_penalty,
+//     min_pixels, max_pixels. The producer never keeps a private copy of these.
+//   * native.json (producer contract): weights, tokenizer/processor identities, prompt,
+//     decode budget, runtime pin and the runtime closure manifest. Overlapping keys are
+//     compared and a difference is a hard error, never a silent reinterpretation.
+//
 // Contract: native/README.md. Machine JSON on stdout, logs on stderr, nonzero on failure.
 
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "ggml-backend.h"
 
 #include <CommonCrypto/CommonDigest.h>
 
@@ -33,6 +41,9 @@
 #include <thread>
 #include <vector>
 
+#include <dlfcn.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 
@@ -56,6 +67,9 @@ struct JValue {
         }
         auto it = obj.find(key);
         return it == obj.end() ? nullptr : &it->second;
+    }
+    bool has(const std::string & key) const {
+        return find(key) != nullptr;
     }
     std::string str_or(const std::string & key, const std::string & def = "") const {
         const JValue * v = find(key);
@@ -403,9 +417,38 @@ struct Options {
     int n_ubatch = 1024;
     int gpu_layers = -1;      // -1 = backend default from metadata, 0 = CPU only
     bool dry_run = false;
-    bool verify_digests = false;
+    bool verify_digests = true;
     bool allow_runtime_mismatch = false;
     bool verbose = false;
+};
+
+struct ConfigFile {
+    std::string path;
+    std::string sha256;
+};
+
+struct ClosureFile {
+    std::string path;
+    long long size = -1;
+    std::string sha256;
+};
+
+struct ClosureManifest {
+    std::string path;
+    std::string sha256;
+    std::string version;
+    std::string commit;
+    int build = 0;
+    std::vector<ClosureFile> files;
+
+    bool declares(const std::string & rel) const {
+        for (const ClosureFile & f : files) {
+            if (f.path == rel) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 struct ModelRef {
@@ -423,14 +466,21 @@ struct ModelRef {
 
     std::string system_prompt = "You are a helpful assistant.";
     std::string default_task = "referring";
+
+    // canonical generation.json
     double temperature = 0.0;
+    bool do_sample = false;
     double repetition_penalty = 1.05;
-    int max_new_tokens = 64;
     int min_pixels = 16384;
     int max_pixels = 524288;
+
+    // native.json producer contract
+    int max_new_tokens = 64;
     int patch_size = 16;
     int spatial_merge_size = 2;
+    std::string seg_token = "<OBJ>";
     int seg_token_id = 152678;
+    std::string image_token = "<|image_pad|>";
     int image_token_id = 151655;
     std::vector<int> stop_token_ids = {151645, 151643};
 
@@ -439,6 +489,12 @@ struct ModelRef {
     std::string runtime_commit;
     int runtime_build = 0;
     int gpu_layers = 999;
+    std::string closure_manifest_rel;
+
+    ClosureManifest closure;
+    ConfigFile generation_src;
+    ConfigFile native_src;
+    ConfigFile processor_src;
 };
 
 std::string getenv_str(const char * name) {
@@ -531,6 +587,36 @@ std::string sha256_file_hex(const std::string & path) {
     return out;
 }
 
+std::string sha256_bytes_hex(const std::string & data) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.data(), (CC_LONG) data.size(), digest);
+    static const char * hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(CC_SHA256_DIGEST_LENGTH * 2);
+    for (unsigned char c : digest) {
+        out.push_back(hex[c >> 4]);
+        out.push_back(hex[c & 0xF]);
+    }
+    return out;
+}
+
+std::string real_dir_path(const std::string & path) {
+    char buf[PATH_MAX];
+    if (::realpath(path.c_str(), buf) == nullptr) {
+        return std::string();
+    }
+    return std::string(buf);
+}
+
+bool path_inside(const std::string & path, const std::string & root) {
+    return path.size() > root.size() && path.compare(0, root.size(), root) == 0 &&
+           path[root.size()] == '/';
+}
+
+bool num_matches(const JValue & v, double expected) {
+    return v.kind == JValue::NUM && std::fabs(v.n - expected) <= 1e-9 * std::max(1.0, std::fabs(expected));
+}
+
 void load_model_ref(const std::string & dir_in, ModelRef & ref) {
     ref.dir = expand_home(dir_in);
     if (ref.dir.empty()) {
@@ -539,37 +625,48 @@ void load_model_ref(const std::string & dir_in, ModelRef & ref) {
     if (!is_dir(ref.dir)) {
         fail(3, "model_ref_missing", "model reference directory not found: " + ref.dir);
     }
-    const std::string meta_path = ref.dir + "/native.json";
-    std::string text;
-    if (!read_text_file(meta_path, text)) {
+
+    // ---- producer contract: native.json ------------------------------------
+    const std::string native_path = ref.dir + "/native.json";
+    std::string native_text;
+    if (!read_text_file(native_path, native_text)) {
         fail(3, "model_ref_missing",
              "missing native.json in model reference " + ref.dir +
              " (written by the WeVis native grounding conversion step)");
     }
-    JValue root;
-    std::string err;
-    if (!JParser(text).parse(root, err)) {
-        fail(3, "model_ref_invalid", "native.json is not valid JSON: " + err);
+    JValue native;
+    {
+        std::string err;
+        if (!JParser(native_text).parse(native, err)) {
+            fail(3, "model_ref_invalid", "native.json is not valid JSON: " + err);
+        }
     }
-    ref.model_id = root.str_or("model_id", ref.model_id);
-    ref.architecture = root.str_or("architecture", ref.architecture);
-    ref.dtype = root.str_or("dtype", ref.dtype);
+    ref.native_src.path = native_path;
+    ref.native_src.sha256 = sha256_bytes_hex(native_text);
 
-    if (const JValue * v = root.find("weights")) {
-        ref.text_gguf = join_path(ref.dir, v->str_or("text_gguf"));
-        ref.mmproj_gguf = join_path(ref.dir, v->str_or("mmproj_gguf"));
-        ref.text_sha256 = v->str_or("text_sha256");
-        ref.mmproj_sha256 = v->str_or("mmproj_sha256");
-        ref.text_size = (long long) v->num_or("text_size_bytes", -1);
-        ref.mmproj_size = (long long) v->num_or("mmproj_size_bytes", -1);
+    ref.model_id = native.str_or("model_id", ref.model_id);
+    ref.architecture = native.str_or("architecture", ref.architecture);
+    ref.dtype = native.str_or("dtype", ref.dtype);
+
+    const JValue * weights = native.find("weights");
+    if (!weights || weights->kind != JValue::OBJ) {
+        fail(3, "model_ref_invalid", "native.json must define a weights object");
     }
-    if (const JValue * v = root.find("prompt")) {
+    ref.text_gguf = join_path(ref.dir, weights->str_or("text_gguf"));
+    ref.mmproj_gguf = join_path(ref.dir, weights->str_or("mmproj_gguf"));
+    ref.text_sha256 = weights->str_or("text_sha256");
+    ref.mmproj_sha256 = weights->str_or("mmproj_sha256");
+    ref.text_size = (long long) weights->num_or("text_size_bytes", -1);
+    ref.mmproj_size = (long long) weights->num_or("mmproj_size_bytes", -1);
+    if (ref.text_gguf.empty() || ref.mmproj_gguf.empty()) {
+        fail(3, "model_ref_invalid", "native.json must name weights.text_gguf and weights.mmproj_gguf");
+    }
+
+    if (const JValue * v = native.find("prompt")) {
         ref.system_prompt = v->str_or("system", ref.system_prompt);
         ref.default_task = v->str_or("default_task", ref.default_task);
     }
-    if (const JValue * v = root.find("generation")) {
-        ref.temperature = v->num_or("temperature", ref.temperature);
-        ref.repetition_penalty = v->num_or("repetition_penalty", ref.repetition_penalty);
+    if (const JValue * v = native.find("decode")) {
         ref.max_new_tokens = (int) v->num_or("max_new_tokens", ref.max_new_tokens);
         if (const JValue * stops = v->find("stop_token_ids")) {
             std::vector<int> ids;
@@ -583,25 +680,347 @@ void load_model_ref(const std::string & dir_in, ModelRef & ref) {
             }
         }
     }
-    if (const JValue * v = root.find("vision")) {
-        ref.min_pixels = (int) v->num_or("min_pixels", ref.min_pixels);
-        ref.max_pixels = (int) v->num_or("max_pixels", ref.max_pixels);
+    if (const JValue * v = native.find("processor")) {
         ref.patch_size = (int) v->num_or("patch_size", ref.patch_size);
         ref.spatial_merge_size = (int) v->num_or("spatial_merge_size", ref.spatial_merge_size);
     }
-    if (const JValue * v = root.find("tokenizer")) {
+    if (const JValue * v = native.find("tokenizer")) {
+        ref.seg_token = v->str_or("seg_token", ref.seg_token);
         ref.seg_token_id = (int) v->num_or("seg_token_id", ref.seg_token_id);
+        ref.image_token = v->str_or("image_token", ref.image_token);
         ref.image_token_id = (int) v->num_or("image_token_id", ref.image_token_id);
     }
-    if (const JValue * v = root.find("runtime")) {
+    if (const JValue * v = native.find("runtime")) {
         ref.runtime_library = v->str_or("library", ref.runtime_library);
         ref.runtime_version = v->str_or("version");
         ref.runtime_commit = v->str_or("commit");
         ref.runtime_build = (int) v->num_or("build", 0);
         ref.gpu_layers = (int) v->num_or("gpu_layers", ref.gpu_layers);
+        if (const JValue * c = v->find("closure")) {
+            ref.closure_manifest_rel = c->str_or("manifest");
+        }
     }
-    if (ref.text_gguf.empty() || ref.mmproj_gguf.empty()) {
-        fail(3, "model_ref_invalid", "native.json must name weights.text_gguf and weights.mmproj_gguf");
+
+    // ---- canonical run settings: generation.json ---------------------------
+    const std::string generation_path = ref.dir + "/generation.json";
+    std::string generation_text;
+    if (!read_text_file(generation_path, generation_text)) {
+        fail(3, "model_ref_missing",
+             "missing generation.json in model reference " + ref.dir +
+             " (canonical sampling and vision budget; this producer does not carry private copies)");
+    }
+    JValue generation;
+    {
+        std::string err;
+        if (!JParser(generation_text).parse(generation, err)) {
+            fail(3, "model_ref_invalid", "generation.json is not valid JSON: " + err);
+        }
+    }
+    ref.generation_src.path = generation_path;
+    ref.generation_src.sha256 = sha256_bytes_hex(generation_text);
+
+    auto require_number = [&](const char * key) -> double {
+        const JValue * v = generation.find(key);
+        if (!v || v->kind != JValue::NUM) {
+            fail(3, "config_missing", std::string("generation.json has no numeric \"") + key + "\"");
+        }
+        return v->n;
+    };
+    ref.temperature = require_number("temperature");
+    ref.repetition_penalty = require_number("repetition_penalty");
+    ref.min_pixels = (int) require_number("min_pixels");
+    ref.max_pixels = (int) require_number("max_pixels");
+    const JValue * do_sample = generation.find("do_sample");
+    if (!do_sample || do_sample->kind != JValue::BOOL) {
+        fail(3, "config_missing", "generation.json has no boolean \"do_sample\"");
+    }
+    ref.do_sample = do_sample->b;
+
+    const std::string generation_model = generation.str_or("model");
+    if (!generation_model.empty() && generation_model != ref.model_id) {
+        fail(3, "config_conflict",
+             "generation.json describes " + generation_model + " but native.json describes " + ref.model_id);
+    }
+    if (const JValue * v = generation.find("seg_token_id");
+        v && v->kind == JValue::NUM && (int) v->n != ref.seg_token_id) {
+        fail(3, "config_conflict",
+             "generation.json seg_token_id " + std::to_string((int) v->n) +
+                 " differs from native.json tokenizer.seg_token_id " + std::to_string(ref.seg_token_id));
+    }
+    const std::string generation_seg_token = generation.str_or("seg_token");
+    if (!generation_seg_token.empty() && generation_seg_token != ref.seg_token) {
+        fail(3, "config_conflict",
+             "generation.json seg_token " + generation_seg_token + " differs from native.json tokenizer.seg_token " +
+                 ref.seg_token);
+    }
+
+    // Old references carried private copies of the canonical fields. They are checked
+    // against generation.json, never preferred over it and never reinterpreted.
+    const JValue * legacy_generation = native.find("generation");
+    const JValue * legacy_vision = native.find("vision");
+    auto check_legacy_number = [&](const JValue * block, const char * block_name, const char * key, double canonical) {
+        if (!block) {
+            return;
+        }
+        const JValue * v = block->find(key);
+        if (!v) {
+            return;
+        }
+        if (!num_matches(*v, canonical)) {
+            fail(3, "config_conflict",
+                 std::string("native.json ") + block_name + "." + key + " = " + jnum(v->n) +
+                     " conflicts with the canonical generation.json value " + jnum(canonical));
+        }
+    };
+    check_legacy_number(legacy_generation, "generation", "temperature", ref.temperature);
+    check_legacy_number(legacy_generation, "generation", "repetition_penalty", ref.repetition_penalty);
+    check_legacy_number(legacy_vision, "vision", "min_pixels", ref.min_pixels);
+    check_legacy_number(legacy_vision, "vision", "max_pixels", ref.max_pixels);
+    if (legacy_generation) {
+        const JValue * v = legacy_generation->find("do_sample");
+        if (v && (v->kind != JValue::BOOL || v->b != ref.do_sample)) {
+            fail(3, "config_conflict",
+                 "native.json generation.do_sample conflicts with the canonical generation.json do_sample");
+        }
+        const JValue * t = legacy_generation->find("max_new_tokens");
+        if (t && t->kind == JValue::NUM && (int) t->n != ref.max_new_tokens) {
+            fail(3, "config_conflict",
+                 "native.json generation.max_new_tokens differs from native.json decode.max_new_tokens");
+        }
+    }
+    if (legacy_vision) {
+        check_legacy_number(legacy_vision, "vision", "patch_size", ref.patch_size);
+        check_legacy_number(legacy_vision, "vision", "spatial_merge_size", ref.spatial_merge_size);
+    }
+
+    // ---- processor contract: processor_config.json -------------------------
+    const std::string processor_path = ref.dir + "/processor_config.json";
+    std::string processor_text;
+    if (read_text_file(processor_path, processor_text)) {
+        JValue processor;
+        std::string err;
+        if (!JParser(processor_text).parse(processor, err)) {
+            fail(3, "config_conflict", "processor_config.json is not valid JSON: " + err);
+        }
+        ref.processor_src.path = processor_path;
+        ref.processor_src.sha256 = sha256_bytes_hex(processor_text);
+        const JValue * image_processor = processor.find("image_processor");
+        if (image_processor && image_processor->kind == JValue::OBJ) {
+            auto check_processor_int = [&](const char * key, int expected) {
+                const JValue * v = image_processor->find(key);
+                if (v && v->kind == JValue::NUM && (int) v->n != expected) {
+                    fail(3, "config_conflict",
+                         std::string("processor_config.json image_processor.") + key + " = " +
+                             std::to_string((int) v->n) + " conflicts with native.json processor." + key + " = " +
+                             std::to_string(expected));
+                }
+            };
+            check_processor_int("patch_size", ref.patch_size);
+            check_processor_int("merge_size", ref.spatial_merge_size);
+        }
+    }
+
+    // ---- compatibility ------------------------------------------------------
+    if (!std::isfinite(ref.temperature) || ref.temperature < 0.0) {
+        fail(3, "config_conflict", "generation.json temperature must be a finite non-negative number");
+    }
+    if (ref.do_sample) {
+        fail(3, "config_unsupported",
+             "generation.json enables sampling (do_sample true); this producer implements the released greedy "
+             "decode and will not silently reinterpret it");
+    }
+    if (ref.temperature != 0.0) {
+        fail(3, "config_conflict",
+             "generation.json disables sampling but sets temperature " + jnum(ref.temperature) +
+                 "; the released decode is greedy, so the two settings are incompatible");
+    }
+    if (!std::isfinite(ref.repetition_penalty) || ref.repetition_penalty <= 0.0) {
+        fail(3, "config_conflict", "generation.json repetition_penalty must be a positive number");
+    }
+    if (ref.min_pixels <= 0 || ref.max_pixels <= 0 || ref.max_pixels < ref.min_pixels) {
+        fail(3, "config_conflict",
+             "generation.json min_pixels/max_pixels are not an ordered positive budget (" +
+                 std::to_string(ref.min_pixels) + " / " + std::to_string(ref.max_pixels) + ")");
+    }
+    if (ref.patch_size <= 0 || ref.spatial_merge_size <= 0) {
+        fail(3, "config_conflict", "native.json processor patch and merge sizes must be positive");
+    }
+    if (ref.max_new_tokens <= 0) {
+        fail(3, "config_conflict", "native.json decode.max_new_tokens must be positive");
+    }
+    const long long pixels_per_token =
+        (long long) ref.patch_size * ref.spatial_merge_size * ref.patch_size * ref.spatial_merge_size;
+    if ((ref.min_pixels % pixels_per_token) != 0 || (ref.max_pixels % pixels_per_token) != 0) {
+        fail(3, "config_conflict",
+             "generation.json pixel budget is not a whole number of " + std::to_string(pixels_per_token) +
+                 "-pixel image tokens (min " + std::to_string(ref.min_pixels) + ", max " +
+                 std::to_string(ref.max_pixels) + ")");
+    }
+
+    // ---- runtime closure manifest ------------------------------------------
+    if (ref.closure_manifest_rel.empty()) {
+        fail(3, "runtime_closure",
+             "native.json runtime.closure.manifest is missing; the producer runs only from its packaged runtime "
+             "closure (native/package_runtime_closure.sh)");
+    }
+    ref.closure.path = join_path(ref.dir, ref.closure_manifest_rel);
+    std::string closure_text;
+    if (!read_text_file(ref.closure.path, closure_text)) {
+        fail(3, "runtime_closure",
+             "runtime closure manifest missing: " + ref.closure.path +
+                 " (run native/package_runtime_closure.sh)");
+    }
+    JValue closure;
+    {
+        std::string err;
+        if (!JParser(closure_text).parse(closure, err)) {
+            fail(3, "runtime_closure",
+                 "closure manifest " + ref.closure.path + " is not valid JSON: " + err);
+        }
+    }
+    ref.closure.sha256 = sha256_bytes_hex(closure_text);
+    if (const JValue * rt = closure.find("runtime")) {
+        ref.closure.version = rt->str_or("version");
+        ref.closure.commit = rt->str_or("commit");
+        ref.closure.build = (int) rt->num_or("build", 0);
+    }
+    const JValue * closure_files = closure.find("files");
+    if (!closure_files || closure_files->kind != JValue::ARR) {
+        fail(3, "runtime_closure", "closure manifest must list files: " + ref.closure.path);
+    }
+    for (const JValue & e : closure_files->arr) {
+        if (e.kind != JValue::OBJ) {
+            fail(3, "runtime_closure", "closure manifest file entry is not an object: " + ref.closure.path);
+        }
+        ClosureFile f;
+        f.path = e.str_or("path");
+        f.size = (long long) e.num_or("size_bytes", -1);
+        f.sha256 = e.str_or("sha256");
+        if (f.path.empty() || f.sha256.empty()) {
+            fail(3, "runtime_closure", "closure manifest file entry is incomplete: " + ref.closure.path);
+        }
+        ref.closure.files.push_back(f);
+    }
+    if (ref.closure.files.empty()) {
+        fail(3, "runtime_closure", "closure manifest lists no files: " + ref.closure.path);
+    }
+    if (ref.runtime_version.empty() || ref.closure.version.empty() || ref.closure.version != ref.runtime_version) {
+        fail(3, "runtime_closure",
+             "closure runtime version " + ref.closure.version + " does not match native.json runtime pin " +
+                 ref.runtime_version);
+    }
+}
+
+struct LoadedBackend {
+    std::string name;
+    std::string path;
+};
+
+// ggml's backend registry logs one line per plugin it loads:
+// "load_backend: loaded MTL backend from /path/libggml-metal.so".
+std::vector<LoadedBackend> g_loaded_backends;
+
+double ms_since(const std::chrono::steady_clock::time_point & t0);
+
+void capture_backend_load(const char * text) {
+    static const std::string marker = "load_backend: loaded ";
+    const std::string line(text);
+    const size_t at = line.find(marker);
+    if (at == std::string::npos) {
+        return;
+    }
+    const size_t name_b = at + marker.size();
+    const size_t from = line.find(" backend from ", name_b);
+    if (from == std::string::npos) {
+        return;
+    }
+    const size_t path_b = from + std::strlen(" backend from ");
+    size_t path_e = path_b;
+    while (path_e < line.size() && line[path_e] != '\n' && line[path_e] != '\r') {
+        ++path_e;
+    }
+    if (g_loaded_backends.size() < 32) {
+        g_loaded_backends.push_back({line.substr(name_b, from - name_b), line.substr(path_b, path_e - path_b)});
+    }
+}
+
+void verify_runtime_closure(const ModelRef & ref, double & digest_ms) {
+    const std::string root = real_dir_path(ref.dir);
+    if (root.empty()) {
+        fail(4, "runtime_closure", "cannot resolve the model reference directory " + ref.dir);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (const ClosureFile & f : ref.closure.files) {
+        const std::string path = join_path(root, f.path);
+        const long long size = file_size(path);
+        if (size < 0) {
+            fail(4, "runtime_closure",
+                 "closure file missing: " + path + " (rebuild the reference with native/package_runtime_closure.sh)");
+        }
+        if (f.size >= 0 && size != f.size) {
+            fail(4, "runtime_closure",
+                 "closure file " + path + " is " + std::to_string(size) + " bytes, manifest says " +
+                     std::to_string(f.size));
+        }
+        const std::string actual = sha256_file_hex(path);
+        if (actual != f.sha256) {
+            fail(4, "runtime_closure",
+                 "closure file " + path + " has sha256 " + actual + ", manifest says " + f.sha256);
+        }
+    }
+    digest_ms = ms_since(t0);
+
+    auto check_image = [&](const char * label, void * symbol) {
+        Dl_info info{};
+        if (dladdr(symbol, &info) == 0 || info.dli_fname == nullptr) {
+            fail(4, "runtime_closure", std::string("cannot resolve the loaded ") + label + " image");
+        }
+        const std::string path = real_dir_path(info.dli_fname);
+        if (path.empty() || !path_inside(path, root)) {
+            fail(4, "runtime_closure",
+                 std::string(label) + " is loaded from " + info.dli_fname +
+                     ", outside the packaged closure " + root +
+                     " (a shared-library override such as DYLD_LIBRARY_PATH is in effect)");
+        }
+        if (!ref.closure.declares(path.substr(root.size() + 1))) {
+            fail(4, "runtime_closure",
+                 std::string(label) + " image " + path + " is not declared in " + ref.closure.path);
+        }
+    };
+    check_image("libllama", reinterpret_cast<void *>(&llama_version));
+    check_image("libmtmd", reinterpret_cast<void *>(&mtmd_get_marker));
+    check_image("libggml", reinterpret_cast<void *>(&ggml_backend_load_all));
+    check_image("libggml-base", reinterpret_cast<void *>(&ggml_backend_reg_name));
+}
+
+void verify_loaded_backends(const ModelRef & ref, int gpu_layers) {
+    const std::string root = real_dir_path(ref.dir);
+    if (root.empty()) {
+        fail(4, "runtime_closure", "cannot resolve the model reference directory " + ref.dir);
+    }
+    if (g_loaded_backends.empty()) {
+        fail(4, "runtime_closure",
+             "llama.cpp loaded no ggml backend plugin, so the packaged runtime closure cannot be confirmed");
+    }
+    bool metal = false;
+    for (const LoadedBackend & b : g_loaded_backends) {
+        const std::string path = real_dir_path(b.path);
+        if (path.empty() || !path_inside(path, root)) {
+            fail(4, "runtime_closure",
+                 "ggml " + b.name + " backend loaded from " + b.path +
+                     ", outside the packaged closure " + root);
+        }
+        if (!ref.closure.declares(path.substr(root.size() + 1))) {
+            fail(4, "runtime_closure",
+                 "ggml " + b.name + " backend " + path + " is not declared in " + ref.closure.path);
+        }
+        if (b.name == "MTL" || b.name == "Metal") {
+            metal = true;
+        }
+    }
+    if (gpu_layers != 0 && !metal) {
+        fail(4, "runtime_backend",
+             "gpu_layers is " + std::to_string(gpu_layers) + " but llama.cpp loaded no Metal backend from the closure");
     }
 }
 
@@ -894,6 +1313,7 @@ int hardware_threads() {
 bool g_verbose_logs = false;
 
 void log_callback(ggml_log_level level, const char * text, void * /*user_data*/) {
+    capture_backend_load(text);
     if (!g_verbose_logs && level == GGML_LOG_LEVEL_DEBUG) {
         return;
     }
@@ -971,6 +1391,8 @@ int main(int argc, char ** argv) {
                 opt.dry_run = true;
             } else if (arg == "--verify-digests") {
                 opt.verify_digests = true;
+            } else if (arg == "--no-verify-digests") {
+                opt.verify_digests = false;
             } else if (arg == "--allow-runtime-mismatch") {
                 opt.allow_runtime_mismatch = true;
             } else if (arg == "--verbose") {
@@ -991,7 +1413,7 @@ int main(int argc, char ** argv) {
                     "  --gpu-layers N          layers offloaded to Metal (0 = CPU only)\n"
                     "  --cpu                   shorthand for --gpu-layers 0\n"
                     "  --dry-run               build and print the request without loading weights\n"
-                    "  --verify-digests        re-hash the GGUF weights before running\n"
+                    "  --no-verify-digests     skip the GGUF digest check (the output then says digests were not hashed)\n"
                     "  --allow-runtime-mismatch  run even if llama.cpp version differs from the reference\n"
                     "  --verbose               full llama.cpp logs on stderr\n"
                     "\n"
@@ -1001,7 +1423,7 @@ int main(int argc, char ** argv) {
                     "            5 tokenize/prefill/decode, 6 no parsable box\n");
                 return 0;
             } else if (arg == "--version") {
-                std::printf("wevisone-ground 1.0.0\n");
+                std::printf("wevisone-ground 1.1.0\n");
                 return 0;
             } else {
                 fail(2, "usage", "unknown argument: " + arg);
@@ -1051,11 +1473,14 @@ int main(int argc, char ** argv) {
             out += "  \"model\": {\"model_id\": " + jstr(ref.model_id) + ", \"model_ref\": " + jstr(ref.dir) +
                    ", \"text_gguf\": " + jstr(ref.text_gguf) + ", \"mmproj_gguf\": " + jstr(ref.mmproj_gguf) + "},\n";
             out += "  \"sampling\": {\"greedy\": " + std::string(ref.temperature <= 0.0 ? "true" : "false") +
+                   ", \"source\": \"generation.json\", \"do_sample\": " +
+                   std::string(ref.do_sample ? "true" : "false") +
                    ", \"temperature\": " + jnum(ref.temperature) +
                    ", \"repetition_penalty\": " + jnum(ref.repetition_penalty) +
                    ", \"max_new_tokens\": " + std::to_string(max_new_tokens) +
                    ", \"stop_token_ids\": " + jint_arr(ref.stop_token_ids) + "},\n";
-            out += "  \"vision\": {\"min_pixels\": " + std::to_string(ref.min_pixels) +
+            out += "  \"vision\": {\"source\": \"generation.json\", \"min_pixels\": " +
+                   std::to_string(ref.min_pixels) +
                    ", \"max_pixels\": " + std::to_string(ref.max_pixels) +
                    ", \"image_min_tokens\": " + std::to_string(min_tokens) +
                    ", \"image_max_tokens\": " + std::to_string(max_tokens) + "}\n";
@@ -1081,17 +1506,36 @@ int main(int argc, char ** argv) {
                  " vs " + std::to_string(ref.mmproj_size) + ")");
         }
 
+        // The GGUF digests are the producer's own weight identity. Hashing is the
+        // default; skipping it is explicit and is reported as unhashed, never as verified.
+        bool text_digest_hashed = false;
+        bool mmproj_digest_hashed = false;
         bool text_digest_ok = false;
         bool mmproj_digest_ok = false;
+        std::string text_digest_actual;
+        std::string mmproj_digest_actual;
+        double weights_digest_ms = 0.0;
+        const auto t_weights_digest = std::chrono::steady_clock::now();
         if (opt.verify_digests) {
-            text_digest_ok = !ref.text_sha256.empty() && sha256_file_hex(ref.text_gguf) == ref.text_sha256;
-            mmproj_digest_ok = !ref.mmproj_sha256.empty() && sha256_file_hex(ref.mmproj_gguf) == ref.mmproj_sha256;
+            if (ref.text_sha256.empty() || ref.mmproj_sha256.empty()) {
+                fail(3, "weights_digest_missing",
+                     "native.json does not record both GGUF digests, so the weights cannot be reported as "
+                     "verified; hash the GGUFs and record them, or pass --no-verify-digests");
+            }
+            text_digest_actual = sha256_file_hex(ref.text_gguf);
+            mmproj_digest_actual = sha256_file_hex(ref.mmproj_gguf);
+            text_digest_hashed = !text_digest_actual.empty();
+            mmproj_digest_hashed = !mmproj_digest_actual.empty();
+            text_digest_ok = text_digest_actual == ref.text_sha256;
+            mmproj_digest_ok = mmproj_digest_actual == ref.mmproj_sha256;
             if (!text_digest_ok || !mmproj_digest_ok) {
                 fail(3, "weights_digest_mismatch",
-                     "GGUF digests differ from native.json (text_ok=" + std::to_string(text_digest_ok) +
-                     ", mmproj_ok=" + std::to_string(mmproj_digest_ok) + ")");
+                     "GGUF digests differ from native.json (text expected " + ref.text_sha256 + " actual " +
+                         text_digest_actual + "; mmproj expected " + ref.mmproj_sha256 + " actual " +
+                         mmproj_digest_actual + ")");
             }
         }
+        weights_digest_ms = ms_since(t_weights_digest);
 
         std::fflush(stdout);
         llama_log_set(log_callback, nullptr);
@@ -1104,6 +1548,10 @@ int main(int argc, char ** argv) {
                  "llama.cpp runtime " + runtime_version + " does not match the reference " +
                  ref.runtime_version + " (pass --allow-runtime-mismatch to run anyway)");
         }
+
+        // ---- packaged runtime closure ------------------------------------
+        double closure_digest_ms = 0.0;
+        verify_runtime_closure(ref, closure_digest_ms);
 
         // ---- model + vision tower ---------------------------------------
         auto t_load = std::chrono::steady_clock::now();
@@ -1128,6 +1576,38 @@ int main(int argc, char ** argv) {
         }
         const llama_vocab * vocab = llama_model_get_vocab(model);
         const int n_vocab = llama_vocab_n_tokens(vocab);
+        verify_loaded_backends(ref, gpu_layers);
+
+        // The reference pins token identities. Read them back from the weights that are
+        // actually loaded instead of trusting the metadata.
+        auto token_piece = [&](int id, std::string & out) {
+            if (id < 0 || id >= n_vocab) {
+                return false;
+            }
+            std::vector<char> buf(256);
+            int32_t n = llama_token_to_piece(vocab, (llama_token) id, buf.data(), (int32_t) buf.size(), 0, true);
+            if (n < 0) {
+                buf.resize((size_t) (-n) + 1);
+                n = llama_token_to_piece(vocab, (llama_token) id, buf.data(), (int32_t) buf.size(), 0, true);
+            }
+            if (n < 0) {
+                return false;
+            }
+            out.assign(buf.data(), (size_t) n);
+            return true;
+        };
+        std::string token_text;
+        if (!token_piece(ref.seg_token_id, token_text) || token_text != ref.seg_token) {
+            fail(4, "token_identity",
+                 "GGUF token " + std::to_string(ref.seg_token_id) + " reads '" + token_text +
+                     "' but native.json tokenizer.seg_token is '" + ref.seg_token + "'");
+        }
+        token_text.clear();
+        if (!token_piece(ref.image_token_id, token_text) || token_text != ref.image_token) {
+            fail(4, "token_identity",
+                 "GGUF token " + std::to_string(ref.image_token_id) + " reads '" + token_text +
+                     "' but native.json tokenizer.image_token is '" + ref.image_token + "'");
+        }
 
         mtmd_context_params mp = mtmd_context_params_default();
         mp.use_gpu = gpu_layers != 0;
@@ -1322,7 +1802,7 @@ int main(int argc, char ** argv) {
         out += "{\n";
         out += "  \"schema\": \"wevisone-ground/v1\",\n";
         out += "  \"ok\": true,\n";
-        out += "  \"tool\": {\"name\": \"wevisone-ground\", \"version\": \"1.0.0\", \"producer\": \"wevisone-vl/native\"},\n";
+        out += "  \"tool\": {\"name\": \"wevisone-ground\", \"version\": \"1.1.0\", \"producer\": \"wevisone-vl/native\"},\n";
         out += "  \"request\": {\n";
         out += "    \"task\": " + jstr(task) + ",\n";
         out += "    \"select\": " + jstr(opt.select) + ",\n";
@@ -1384,8 +1864,29 @@ int main(int argc, char ** argv) {
         out += "    \"mmproj_gguf\": {\"path\": " + jstr(ref.mmproj_gguf) + ", \"size_bytes\": " +
                std::to_string(file_size(ref.mmproj_gguf)) + ", \"sha256\": " + jstr(ref.mmproj_sha256) + "},\n";
         out += "    \"digests_verified\": " + std::string((text_digest_ok && mmproj_digest_ok) ? "true" : "false") + ",\n";
+        out += "    \"digests\": {\"policy\": " + std::string(opt.verify_digests ? "\"hashed\"" : "\"skipped\"") +
+               ",\n";
+        out += "      \"text\": {\"expected\": " + jstr(ref.text_sha256) + ", \"actual\": " + jstr(text_digest_actual) +
+               ", \"hashed\": " + std::string(text_digest_hashed ? "true" : "false") +
+               ", \"matched\": " + std::string(text_digest_ok ? "true" : "false") + "},\n";
+        out += "      \"mmproj\": {\"expected\": " + jstr(ref.mmproj_sha256) + ", \"actual\": " + jstr(mmproj_digest_actual) +
+               ", \"hashed\": " + std::string(mmproj_digest_hashed ? "true" : "false") +
+               ", \"matched\": " + std::string(mmproj_digest_ok ? "true" : "false") + "}},\n";
         out += "    \"params\": " + std::to_string((unsigned long long) llama_model_n_params(model)) + ",\n";
         out += "    \"seg_token_id\": " + std::to_string(ref.seg_token_id) + "\n";
+        out += "  },\n";
+
+        out += "  \"config\": {\n";
+        out += "    \"generation_json\": {\"path\": " + jstr(ref.generation_src.path) +
+               ", \"sha256\": " + jstr(ref.generation_src.sha256) + "},\n";
+        out += "    \"native_json\": {\"path\": " + jstr(ref.native_src.path) +
+               ", \"sha256\": " + jstr(ref.native_src.sha256) + "},\n";
+        if (ref.processor_src.path.empty()) {
+            out += "    \"processor_config_json\": null\n";
+        } else {
+            out += "    \"processor_config_json\": {\"path\": " + jstr(ref.processor_src.path) +
+                   ", \"sha256\": " + jstr(ref.processor_src.sha256) + "}\n";
+        }
         out += "  },\n";
 
         out += "  \"runtime\": {\n";
@@ -1398,7 +1899,21 @@ int main(int argc, char ** argv) {
         out += "    \"gpu_layers\": " + std::to_string(gpu_layers) + ",\n";
         out += "    \"n_threads\": " + std::to_string(threads) + ",\n";
         out += "    \"n_ctx\": " + std::to_string(opt.n_ctx) + ",\n";
-        out += "    \"vision\": {\"min_pixels\": " + std::to_string(ref.min_pixels) +
+        out += "    \"closure\": {\"manifest\": " + jstr(ref.closure.path) +
+               ", \"sha256\": " + jstr(ref.closure.sha256) +
+               ", \"files_verified\": " + std::to_string(ref.closure.files.size()) +
+               ", \"digest_ms\": " + jnum(closure_digest_ms, 1) + ",\n";
+        out += "      \"backends\": [";
+        for (size_t k = 0; k < g_loaded_backends.size(); ++k) {
+            if (k) {
+                out += ", ";
+            }
+            out += "{\"name\": " + jstr(g_loaded_backends[k].name) + ", \"path\": " +
+                   jstr(g_loaded_backends[k].path) + "}";
+        }
+        out += "]},\n";
+        out += "    \"vision\": {\"source\": \"generation.json\", \"min_pixels\": " +
+               std::to_string(ref.min_pixels) +
                ", \"max_pixels\": " + std::to_string(ref.max_pixels) +
                ", \"image_min_tokens\": " + std::to_string(min_tokens) +
                ", \"image_max_tokens\": " + std::to_string(max_tokens) +
@@ -1410,6 +1925,8 @@ int main(int argc, char ** argv) {
         out += "  },\n";
 
         out += "  \"sampling\": {\"greedy\": " + std::string(ref.temperature <= 0.0 ? "true" : "false") +
+               ", \"source\": \"generation.json\", \"do_sample\": " +
+               std::string(ref.do_sample ? "true" : "false") +
                ", \"temperature\": " + jnum(ref.temperature) +
                ", \"repetition_penalty\": " + jnum(ref.repetition_penalty) +
                ", \"max_new_tokens\": " + std::to_string(max_new_tokens) +
@@ -1419,6 +1936,7 @@ int main(int argc, char ** argv) {
                ", \"generated\": " + std::to_string(generated.size()) + "},\n";
         out += "  \"timing\": {\"total_ms\": " + jnum(total_ms, 1) +
                ", \"model_load_ms\": " + jnum(model_load_ms, 1) +
+               ", \"weights_digest_ms\": " + jnum(weights_digest_ms, 1) +
                ", \"prefill_ms\": " + jnum(prefill_ms, 1) +
                ", \"decode_ms\": " + jnum(decode_ms, 1) + "}\n";
         out += "}\n";

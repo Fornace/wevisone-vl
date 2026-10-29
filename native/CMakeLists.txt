@@ -33,16 +33,30 @@ find_library(MTMD_LIBRARY mtmd
 find_library(GGML_LIBRARY ggml
   HINTS ${_hints} ${CMAKE_PREFIX_PATH}
   PATH_SUFFIXES lib)
+find_library(GGML_BASE_LIBRARY ggml-base
+  HINTS ${_hints} ${CMAKE_PREFIX_PATH}
+  PATH_SUFFIXES lib)
+find_path(GGML_INCLUDE_DIR ggml-backend.h
+  HINTS ${_hints} ${CMAKE_PREFIX_PATH}
+  PATH_SUFFIXES include)
 
-if(NOT LLAMA_INCLUDE_DIR OR NOT LLAMA_LIBRARY OR NOT MTMD_LIBRARY)
+if(NOT LLAMA_INCLUDE_DIR OR NOT LLAMA_LIBRARY OR NOT MTMD_LIBRARY OR NOT GGML_INCLUDE_DIR OR NOT GGML_BASE_LIBRARY)
   message(FATAL_ERROR
     "llama.cpp runtime not found. Point CMAKE_PREFIX_PATH or LLAMA_RUNTIME_ROOT at an "
-    "install that provides include/llama.h, include/mtmd.h, lib/libllama and lib/libmtmd.")
+    "install that provides include/llama.h, include/mtmd.h, include/ggml-backend.h, "
+    "lib/libllama and lib/libmtmd.")
 endif()
 
 add_executable(wevisone-ground wevisone_ground.cpp)
-target_include_directories(wevisone-ground PRIVATE ${LLAMA_INCLUDE_DIR})
-target_link_libraries(wevisone-ground PRIVATE ${MTMD_LIBRARY} ${LLAMA_LIBRARY} ${GGML_LIBRARY})
+target_include_directories(wevisone-ground PRIVATE ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR})
+target_link_libraries(wevisone-ground PRIVATE ${MTMD_LIBRARY} ${LLAMA_LIBRARY} ${GGML_LIBRARY} ${GGML_BASE_LIBRARY})
 target_link_libraries(wevisone-ground PRIVATE "-framework Foundation")
+
+# The installed producer resolves llama.cpp, mtmd, ggml and the ggml backend plugins
+# from its own packaged closure; native/package_runtime_closure.sh rewrites the build
+# tree paths to @rpath and records the digests.
+set_target_properties(wevisone-ground PROPERTIES
+  INSTALL_RPATH "@loader_path/../lib"
+  BUILD_WITH_INSTALL_RPATH OFF)
 
 install(TARGETS wevisone-ground RUNTIME DESTINATION bin)
