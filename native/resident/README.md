@@ -47,11 +47,28 @@ Reply: `{schema, id, ok:true, result:<wevisone-ground/v1>}` or
 `{schema, id, ok:false, error:{kind,message}}`.
 
 The socket is mode 0600 in a same-user 0700 directory. Existing sockets are not replaced.
-Same-UID clients are admitted serially; a disconnected caller cancels only its operation.
-Native GPU command buffers are joined before the queue is reused. The original encoded image
-bytes and SHA, model/reference identities, prompt, generated ids, box/point geometry, raw
-answer and timings are returned. Invalid shapes fail rather than being silently discarded.
-Explicit `none`/`null` is distinct from malformed output.
+Same-UID clients are admitted serially. For an initial candidate comparison, one owner starts
+one producer process with its explicit `--reference` and `--socket`, waits for its `WEVIS_READY`
+line, then gives that same socket path and expected reference SHA-256 to both clients. Neither
+client starts its own producer. This candidate reference is not `CURRENT`.
+
+The request limit is 64 MiB including the NDJSON envelope. Ordinary requests keep the write
+side open until one newline-framed reply with matching `id`; do not half-close to signal a
+complete ordinary request. To cancel a completely transmitted request, the client calls
+`shutdown(SHUT_WR)` and retains the read side. A correlated `error.kind: cancelled` reply
+is emitted after the operation unwinds and its GPU lease is released. A completed successful
+reply may race with cancellation and represents completion, not a cancellation acknowledgement.
+Before the newline, a write-side EOF produces `error.kind: transport`, message `Incomplete request`
+and an empty id, because no envelope was admitted; no model execution starts. A lost connection,
+EOF without the terminal frame, or timeout is an unknown outcome, not proof of joined cancellation
+and not permission for an automatic retry. The service uses its configured idle interval as the
+socket read/write timeout; the client must enforce and report its own timeout.
+
+The original encoded image bytes and SHA, model/reference identities, prompt, generated ids,
+box/point geometry, raw answer and timings are returned. `model.reference_sha256` is the
+snapshot actually loaded and remains unchanged on a warm session even if its reference file
+is replaced; clients compare it to their explicitly expected digest. Invalid shapes fail rather
+than being silently discarded. Explicit `none`/`null` is distinct from malformed output.
 
 Task inputs match the released task prompts. All coordinates supplied in `reference_boxes`,
 `box`, and `candidate_boxes` are source pixels. OCR and visual prompting take no selector.
@@ -62,9 +79,9 @@ box through the consumed `<OBJ>` state. `primitive: box_score` takes one explici
 not model likelihoods. The separate `primitive: box_likelihood` accepts candidate boxes without
 a reference mask. One shared-prefix, ancestor-masked coordinate tree computes the model's
 full-vocabulary conditional log probabilities and near-bin interpolation; choice probabilities
-normalize only across the supplied candidate set. This tree path is source-built but numerically
-unmeasured. Whole generation and zero-generation masks never substitute SAM2/Mask2Alpha for the
-WeVis decoder.
+normalize only across the supplied candidate set. Attempt 06 measured this tree against its
+own presence forward on one real image, not against an independent model oracle. Whole generation
+and zero-generation masks never substitute SAM2/Mask2Alpha for the WeVis decoder.
 
 Normal service requests own the shared `/tmp/fornace-gpu.lock` flock while executing.
 `--external-gpu-lock` is only for a complete bounded run started by `gpu_lock_run`: the service
@@ -93,11 +110,20 @@ Artifacts: `~/works/artifacts/eugeny/l5-ground-20261104/resident-producer/`.
   did not wake on macOS listener shutdown; the producer now uses a nonblocking owned listener.
   The retained real-image malformed-request path returns its `invalid_request` without waiting
   for the GPU and an idle service exits with code 143. In-flight cancellation is still unverified.
+- Attempt 06 used fixed-point bicubic and Imagineer head64 correction together. Bottle and apple
+  outputs both matched retained one-shot responses and boxes at 512-token settings. Cold and warm
+  bottle socket wall times were 12812 and 1432 ms; warm native runtime was 858 ms. A cold model-load
+  disconnect joined in 44.5 ms; a separate prefix-transfer disconnect joined and the next request
+  succeeded. The tree's first coordinate log probability differed from its own presence forward
+  by 3.70e-7 nats, with identical duplicate-candidate results; forward 219 ms, socket 893 ms.
+- `halfclose-01/` used the actual service and retained image but cancelled at request preparation,
+  before model execution. A complete request followed by SHUT_WR returned its correlated cancelled
+  reply; partial transmission returned an incomplete-request error with empty id.
 - Real-image teacher-forced WeVis decoder and shared-mask candidate scoring executed. Decoder
   took about 3.1 seconds on CPU. This is execution evidence, not matte quality or oracle parity.
 
-Not tested: post-bicubic/head64 apple parity, tree likelihood numerics, complete in-flight
-cancellation and idle unload, Imagineer app integration, or the trained Eugeny visual bridge.
+Not tested: independent tree and mask numerical parity, later decoder-cancellation changes at
+runtime, idle unload and reload, the Imagineer app path, or the trained Eugeny visual bridge.
 
 Historical 3.3-second legacy timing included 2.327 seconds of hashing, 0.467 seconds of load,
 0.172 seconds prefill and 0.146 seconds decode. Resident caching avoids repeated hash/load;
