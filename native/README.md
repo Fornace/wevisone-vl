@@ -180,6 +180,24 @@ The geometry the model actually saw is asserted after tokenize: the decoded imag
 grid must be exactly `target/32`, otherwise the run fails with `preprocess` instead of
 reporting boxes in a frame it cannot map.
 
+### Upstream status of this resize (checked 2026-11-04)
+
+* transformers `5.22.1` (PyPI, 2026-10-30) keeps the same `smart_resize` and
+  `PILImageResampling.BICUBIC` with `factor = patch_size * merge_size` as the installed
+  `5.19.0`, so the resize above matches the current processor, not only the local one.
+* llama.cpp `f711c8f30` (2026-10-19, "mtmd : match the transformers Qwen-VL resize",
+  PR #30736) sets `image_resize_pad = PAD_NONE` and `image_round_half_even = true` for
+  Qwen-VL: current llama.cpp already resizes like the HF processor and no longer
+  letterboxes. The runtime this reference pins is `0.7.0` / `620d2225` (2026-10-15), four
+  days older than that fix, so it still pads and the producer must do the resize itself.
+* That duplication is therefore temporary. Once the reference is repackaged against a
+  llama.cpp at or past `f711c8f30` (Homebrew stable is `0.8.0` while `0.7.0` is
+  installed), the producer's resize can be deleted: the bitmap it passes today is already
+  exactly the size upstream copies unchanged.
+* Current llama.cpp also warns that Qwen-VL models want at least 1024 image tokens for
+  grounding, which is another reason the previous 512-token, 704x704 encode budget was
+  not a neutral choice.
+
 ## Build
 
 ```sh
