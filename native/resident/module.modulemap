@@ -1,0 +1,4 @@
+module CWevis {
+    header "wevis_c_api.h"
+    export *
+}

@@ -1,0 +1,351 @@
+import CWevis
+import Foundation
+import Darwin
+
+// The producer process serializes access to this model owner. A consumer never links or
+// loads another copy. One explicit immutable reference binds its weights and settings.
+final class WevisResident: @unchecked Sendable {
+    let referenceURL: URL
+    private var session: OpaquePointer?
+    private var snapshot: WevisReference.Loaded?
+    private var tokenizer: TextBPETokenizer?
+    private var prefixTokens: [Int32] = []
+
+    init(referenceURL: URL) { self.referenceURL = referenceURL }
+    deinit { unload() }
+
+    func unload() {
+        if let session { wevis_session_close(session) }
+        session = nil; snapshot = nil; tokenizer = nil; prefixTokens = []
+    }
+
+    private func load() throws -> (OpaquePointer, TextBPETokenizer, WevisReference.Loaded) {
+        if let session, let tokenizer, let snapshot { return (session, tokenizer, snapshot) }
+        let snap = try WevisReference.load(referenceURL)
+        guard let decoderURL = snap.decoderURL else { throw WevisError("reference", "Native runtime needs its bound decoder archive") }
+        let tokJSON = try JSONSerialization.jsonObject(with: snap.tokenizerData) as? [String: Any]
+        guard let pretok = tokJSON?["pre_tokenizer"] as? [String: Any],
+              let steps = pretok["pretokenizers"] as? [[String: Any]],
+              let split = steps.first, let pattern = split["pattern"] as? [String: Any],
+              let regex = pattern["Regex"] as? String else {
+            throw WevisError("reference", "Tokenizer has no declared pretokenizer grammar")
+        }
+        let tok = try TextBPETokenizer(data: snap.tokenizerData, pretokenizerGrammar: regex, normalization: .none)
+        for (piece, id) in [("<|vision_start|>", 151652), ("<|image_pad|>", 151655),
+                            ("<|vision_end|>", 151653), ("<0>", 151669), ("<1000>", 152669),
+                            ("<ref>", 152670), ("<box>", 152672), ("<OBJ>", 152678)] {
+            guard try tok.tokenID(forAddedToken: piece) == id else {
+                throw WevisError("identity", "Tokenizer identity mismatch for \(piece)")
+            }
+        }
+        let absenceTokens: [(Int, String)] = [(845, " null"), (1770, " NULL"), (2240, " None"),
+            (2921, "null"), (3280, "Null"), (4064, "None"), (4576, "NULL"), (6697, "none"),
+            (6857, " none"), (18084, " Null"), (31190, "\tNULL"), (40910, "\tNull"),
+            (42869, " NONE"), (45425, "NONE"), (60274, "\tnull"), (84754, "\tNone")]
+        for (id, spelling) in absenceTokens {
+            guard try tok.decode([id], skipSpecialTokens: false) == spelling else {
+                throw WevisError("identity", "Absence-token identity differs at \(id)")
+            }
+        }
+        let prefix = "<|im_start|>system\n\(snap.generation.system_prompt)<|im_end|>\n<|im_start|>user\n<|vision_start|>"
+        let ids = try tok.encode(prefix).map(Int32.init)
+        var opened: OpaquePointer?
+        var error = [CChar](repeating: 0, count: 2048)
+        let ok = wevis_session_open(snap.weightsURL.path, snap.metallibURL.path,
+                                    decoderURL.path, true, &opened, &error, error.count)
+        guard ok, let opened else { throw WevisError("runtime", wevisErrorText(error)) }
+        let actualModel = String(cString: wevis_session_model_sha256(opened))
+        let actualDecoder = String(cString: wevis_session_decoder_sha256(opened))
+        guard actualModel == snap.reference.weights.sha256,
+              snap.reference.decoder == nil || actualDecoder == snap.reference.decoder?.sha256 else {
+            wevis_session_close(opened)
+            throw WevisError("identity", "Mapped weights differ from the bound reference")
+        }
+        session = opened; snapshot = snap; tokenizer = tok; prefixTokens = ids
+        return (opened, tok, snap)
+    }
+
+    private func identity(_ sess: OpaquePointer, _ snap: WevisReference.Loaded) -> [String: Any] {
+        ["model_id": snap.reference.model_id, "reference_sha256": snap.sha256,
+         "reference": snap.url.path, "safetensors_sha256": String(cString: wevis_session_model_sha256(sess)),
+         "decoder_sha256": String(cString: wevis_session_decoder_sha256(sess)),
+         "metallib_sha256": snap.reference.metallib.sha256,
+         "tokenizer_sha256": snap.reference.tokenizer.sha256,
+         "generation_sha256": snap.reference.generation.sha256,
+         "preprocessing_id": snap.reference.preprocessing_id,
+         "digests_verified": wevis_session_digests_verified(sess),
+         "device": String(cString: wevis_session_device(sess)), "shader_language": "Metal4.1",
+         "queue": "MTLCommandQueue-tracked-resources", "decoder_execution": "Accelerate-FP32-CPU",
+         "upstream": snap.reference.upstream]
+    }
+
+    private func vision(_ p: wevis_prefix_stats) -> [String: Any] {
+        ["processed_px": [Int(p.target_width), Int(p.target_height)],
+         "source_px": [Int(p.src_width), Int(p.src_height)],
+         "image_tokens": Int(p.merged_tokens), "token_grid": [Int(p.grid_w) / 2, Int(p.grid_h) / 2],
+         "max_pixels": Int(p.max_pixels), "min_pixels": Int(p.min_pixels),
+         "vision_cache_hit": p.vision_cache_hit, "prefix_kv_cache_hit": p.prefix_kv_cache_hit]
+    }
+
+    // This method runs on the server's serial work queue, with one cancellation flag owned
+    // by the accepted socket operation. GPU completions are joined before it returns.
+    func execute(_ request: [String: Any], cancellation: OpaquePointer) throws -> [String: Any] {
+        let start = ContinuousClock.now
+        guard !wevis_cancel_is_requested(cancellation) else { throw WevisError("cancelled", "Client disconnected") }
+        let allowed: Set<String> = ["image", "task", "select", "reference_boxes", "max_new_tokens", "max_pixels",
+                                    "exempt_coord_penalty", "primitive", "box", "candidate_boxes"]
+        guard Set(request.keys).isSubset(of: allowed) else {
+            throw WevisError("invalid_request", "Unknown fields: \(Set(request.keys).subtracting(allowed).sorted())")
+        }
+        let (data, width, height) = try wevisImage(request["image"])
+        guard width <= Int(Int32.max), height <= Int(Int32.max), width <= Int.max / height else {
+            throw WevisError("invalid_request", "Image dimensions do not fit the native ABI")
+        }
+        let imageSHA = wevisSHA256(data)
+        let task: String
+        if let raw = request["task"] {
+            guard let text = raw as? String else { throw WevisError("invalid_request", "task must be a string") }
+            task = text
+        } else { task = "referring" }
+        let select: String
+        if let raw = request["select"] {
+            guard let text = raw as? String, !text.contains("\0") else { throw WevisError("invalid_request", "select must be text without NUL") }
+            select = text
+        } else if ["ocr", "visual_prompt", "count_box", "count_point"].contains(task) { select = "" }
+        else { throw WevisError("invalid_request", "select is required") }
+        if ["ocr", "visual_prompt"].contains(task), request["select"] != nil {
+            throw WevisError("invalid_request", "\(task) takes no select; use its declared prompt inputs")
+        }
+        if !["ocr", "visual_prompt", "count_box", "count_point"].contains(task), select.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw WevisError("invalid_request", "select must not be empty")
+        }
+        var referenceBoxes: [[Double]] = []
+        if let raw = request["reference_boxes"] {
+            guard task == "visual_prompt", let list = raw as? [Any], !list.isEmpty else {
+                throw WevisError("invalid_request", "reference_boxes needs a nonempty visual_prompt box array")
+            }
+            referenceBoxes = try list.map { try wevisBox($0, width: width, height: height) }
+        }
+        let promptTask = (request["primitive"] as? String).map { $0 == "presence" ? "referring" : "matting" } ?? task
+        let prompt = try wevisPrompt(task: promptTask, select: select, boxes: referenceBoxes, width: width, height: height)
+        let (sess, tok, snap) = try load()
+        wevis_session_set_cancel(sess, cancellation)
+        defer { wevis_session_set_cancel(sess, nil) }
+        guard !wevis_cancel_is_requested(cancellation) else { throw WevisError("cancelled", "Client disconnected during load") }
+        let gen = snap.generation
+        let maxPixels = try request["max_pixels"].map { try wevisInteger($0, name: "max_pixels") } ?? gen.max_pixels
+        let maxTokens = try request["max_new_tokens"].map { try wevisInteger($0, name: "max_new_tokens") } ?? gen.max_new_tokens
+        guard maxPixels >= gen.min_pixels else { throw WevisError("invalid_request", "max_pixels is smaller than min_pixels") }
+        let exempt = try request["exempt_coord_penalty"].map { try wevisBool($0, name: "exempt_coord_penalty") } ?? gen.exempt_coord_penalty
+        let suffix = try tok.encode("<|vision_end|>\(prompt)<|im_end|>\n<|im_start|>assistant\n").map(Int32.init)
+        // The real cached-attention kernel stores at most 8192 keys. The native runtime
+        // also checks the full image + prompt extent before allocating its session cache.
+        if request["primitive"] == nil, Int(maxTokens) + suffix.count + prefixTokens.count > 8192 {
+            throw WevisError("invalid_request", "Token budget plus text prefix exceeds native 8192-key attention capacity")
+        }
+        if let raw = request["primitive"] {
+            guard let primitive = raw as? String else { throw WevisError("invalid_request", "primitive must be a string") }
+            return try primitiveResult(primitive, request: request, data: data, width: width, height: height,
+                                       imageSHA: imageSHA, select: select, suffix: suffix, maxPixels: maxPixels,
+                                       sess: sess, tok: tok, snap: snap, start: start)
+        }
+        guard request["box"] == nil, request["candidate_boxes"] == nil else {
+            throw WevisError("invalid_request", "box and candidate_boxes belong to primitive requests")
+        }
+        let needsMasks = task == "segmentation" || task == "matting"
+        guard !needsMasks || snap.decoderURL != nil else { throw WevisError("unavailable", "This reference has no WeVis mask decoder") }
+        var native = wevis_generate_result()
+        var error = [CChar](repeating: 0, count: 2048)
+        let ok = data.withUnsafeBytes { bytes in
+            prefixTokens.withUnsafeBufferPointer { prefix in
+                suffix.withUnsafeBufferPointer { suffix in
+                    wevis_session_generate(sess, bytes.bindMemory(to: UInt8.self).baseAddress, data.count,
+                        prefix.baseAddress, prefix.count, suffix.baseAddress, suffix.count,
+                        gen.min_pixels, maxPixels, maxTokens, gen.repetition_penalty, exempt, needsMasks,
+                        &native, &error, error.count)
+                }
+            }
+        }
+        guard ok else { throw WevisError(wevis_cancel_is_requested(cancellation) ? "cancelled" : "runtime", wevisErrorText(error)) }
+        defer { wevis_free_generate_result(&native) }
+        guard native.prefix.src_width == width, native.prefix.src_height == height else {
+            throw WevisError("geometry", "Native decoded dimensions differ from source metadata")
+        }
+        let rawIDs = native.n_tokens > 0 ? Array(UnsafeBufferPointer(start: native.token_ids, count: Int(native.n_tokens))).map(Int.init) : []
+        let stops = Set(gen.stop_token_ids)
+        let ids = rawIDs.last.map(stops.contains) == true ? Array(rawIDs.dropLast()) : rawIDs
+        let response = try tok.decode(ids, skipSpecialTokens: false)
+        guard native.stopped_on_eos, !native.budget_exhausted else {
+            throw WevisError("decode_incomplete", "Native output exhausted its budget: \(response)")
+        }
+        let parsed = try WevisParsed(tokens: ids, tokenizer: tok)
+        let boxes = parsed.shapes.filter { $0.kind == "box" }
+        let points = parsed.shapes.filter { $0.kind == "point" }
+        let found = !parsed.shapes.isEmpty || (task == "freeform" && parsed.absentRefs.isEmpty && !response.isEmpty)
+        guard found || !parsed.absentRefs.isEmpty else { throw WevisError("no_shape", "No explicit absence or supported result: \(response)") }
+        if found, task == "point" || task == "count_point", points.isEmpty {
+            throw WevisError("malformed_output", "Point task produced no points: \(response)")
+        }
+        if found, !["point", "count_point", "freeform"].contains(task), boxes.isEmpty {
+            throw WevisError("malformed_output", "Box task produced no boxes: \(response)")
+        }
+        var result: [String: Any] = ["found": found, "response": response,
+            "response_coordinate_space": "source_image_bins_1000",
+            "box": boxes.first.map { primary($0, width: width, height: height) } ?? NSNull(),
+            "boxes": boxes.map { $0.json(width: width, height: height) },
+            "points": points.map { $0.json(width: width, height: height) },
+            "parse": ["method": "token_ids", "n_boxes": boxes.count, "n_points": points.count,
+                      "stopped_on_eos": native.stopped_on_eos, "budget_exhausted": native.budget_exhausted]]
+        if !found { result["absent"] = ["explicit": true, "refs": parsed.absentRefs] }
+        var decoderMS = 0.0
+        if needsMasks, found {
+            guard parsed.objectCount == boxes.count, parsed.objectCount == native.n_obj, let states = native.obj_states,
+                  boxes.allSatisfy({ $0.objectIndex != nil }) else {
+                throw WevisError("obj_alignment", "Every mask box must have its own generated and consumed <OBJ> state")
+            }
+            let ordered = boxes.sorted { $0.objectIndex! < $1.objectIndex! }
+            let coords = ordered.flatMap { $0.bins.map { Float($0) / 1000 } }
+            var alpha: UnsafeMutablePointer<UInt8>?
+            var fg = [Float](repeating: 0, count: ordered.count), soft = fg
+            let decoded = coords.withUnsafeBufferPointer { coords in
+                wevis_session_decode_masks(sess, imageSHA, gen.min_pixels, maxPixels, Int32(width), Int32(height),
+                    states, coords.baseAddress, Int32(ordered.count), &alpha, &fg, &soft, &decoderMS, &error, error.count)
+            }
+            guard decoded, let alpha else { throw WevisError("decoder", wevisErrorText(error)) }
+            defer { wevis_free_bytes(alpha) }
+            result["mattes"] = try ordered.enumerated().map { index, box -> [String: Any] in
+                let png = try wevisGrayPNG(Data(bytes: alpha.advanced(by: index * width * height), count: width * height), width: width, height: height)
+                return ["ref": box.label, "obj_index": index, "alpha_base64": png.base64EncodedString(),
+                        "source_width": width, "source_height": height, "alpha_width": width, "alpha_height": height,
+                        "matte_producer": "wevisone-mask-decoder-fp32", "decoder_execution": "Accelerate-CPU",
+                        "mask_foreground_percent": fg[index], "soft_edge_percent": soft[index],
+                        "wevis_mask_decoder_sidecar_executed": true]
+            }
+        }
+        var echoed: [String: Any] = ["task": task, "select": select,
+            "image": ["width": width, "height": height, "sha256": imageSHA],
+            "prompt": "<|im_start|>system\n\(gen.system_prompt)<|im_end|>\n<|im_start|>user\n<__media__>\(prompt)<|im_end|>\n<|im_start|>assistant\n"]
+        if !referenceBoxes.isEmpty { echoed["reference_boxes"] = referenceBoxes }
+        return ["schema": "wevisone-ground/v1", "ok": true,
+            "tool": ["name": "wevisone-resident", "producer": "wevisone-vl/native", "version": "2.0.0-candidate"],
+            "request": echoed, "result": result, "model": identity(sess, snap),
+            "runtime": ["resident": true, "vision": vision(native.prefix)],
+            "sampling": ["greedy": true, "max_new_tokens": maxTokens, "temperature": gen.temperature,
+                         "repetition_penalty": gen.repetition_penalty, "exempt_coord_penalty": exempt],
+            "tokens": ["generated": ids.count, "ids": ids, "stop_included_ids": rawIDs],
+            "timing": ["request_wall_ms": elapsed(start), "runtime_ms": native.total_ms,
+                       "loaded_session_ms": wevis_session_load_ms(sess), "decode_image_ms": native.prefix.decode_image_ms,
+                       "vision_encode_ms": native.prefix.vision_encode_ms, "prefix_prefill_ms": native.prefix.prefix_prefill_ms,
+                       "suffix_prefill_ms": native.suffix_prefill_ms, "decode_ms": native.decode_ms, "decoder_ms": decoderMS]]
+    }
+
+    private func primary(_ shape: WevisShape, width: Int, height: Int) -> [String: Any] {
+        let px = shape.pixels(width: width, height: height)
+        return ["space": "source_image_pixels", "origin": "top_left", "format": "xyxy", "ref": shape.label,
+                "xyxy_px": px, "xyxy_px_int": px.map { Int($0.rounded()) },
+                "xyxy_norm": shape.bins.map { Double($0) / 1000 }, "bins_1000": shape.bins]
+    }
+    private func elapsed(_ start: ContinuousClock.Instant) -> Double {
+        let d = start.duration(to: .now)
+        return Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15
+    }
+
+    private func primitiveResult(_ name: String, request: [String: Any], data: Data, width: Int, height: Int,
+                                  imageSHA: String, select: String, suffix: [Int32], maxPixels: Int32,
+                                  sess: OpaquePointer, tok: TextBPETokenizer, snap: WevisReference.Loaded,
+                                  start: ContinuousClock.Instant) throws -> [String: Any] {
+        guard ["presence", "box_score", "matte"].contains(name) else { throw WevisError("invalid_request", "Unknown primitive") }
+        let labels = try tok.encode(select).map(Int32.init)
+        let minPixels = snap.generation.min_pixels
+        var error = [CChar](repeating: 0, count: 2048)
+        var result: [String: Any]
+        var info: [String: Any]
+        var forwardMS: Double
+        switch name {
+        case "presence":
+            guard request["box"] == nil, request["candidate_boxes"] == nil else { throw WevisError("invalid_request", "presence takes no boxes") }
+            var p = wevis_presence_result()
+            let ok = data.withUnsafeBytes { bytes in
+                prefixTokens.withUnsafeBufferPointer { prefix in
+                    suffix.withUnsafeBufferPointer { suffix in
+                        labels.withUnsafeBufferPointer { labels in
+                            wevis_session_presence(sess, bytes.bindMemory(to: UInt8.self).baseAddress, data.count,
+                                prefix.baseAddress, prefix.count, suffix.baseAddress, suffix.count,
+                                labels.baseAddress, labels.count, minPixels, maxPixels, &p, &error, error.count)
+                        }
+                    }
+                }
+            }
+            guard ok else { throw WevisError("runtime", wevisErrorText(error)) }
+            let probs = withUnsafeBytes(of: p.x1_probs) { Array($0.bindMemory(to: Float.self)) }
+            result = ["probability_semantics": "teacher_forced_label_prefix_decomposition_not_calibrated",
+                      "p_present": p.p_present, "p_absent": p.p_absent, "residual_mass": p.residual_mass,
+                      "p_ref": p.p_ref, "p_box": p.p_box, "coord_mass": p.coord_mass,
+                      "p_absent_first": p.p_absent_first, "p_absent_second": p.p_absent_second,
+                      "p_absent_third": p.p_absent_third, "x1_probs": probs, "x1_argmax_bin": Int(p.x1_argmax),
+                      "x1_expected_norm": p.x1_expected]
+            info = vision(p.prefix); forwardMS = p.forward_ms
+        case "matte":
+            guard let raw = request["box"], snap.decoderURL != nil else { throw WevisError("invalid_request", "matte requires box and a decoder reference") }
+            let box = try wevisBox(raw, width: width, height: height)
+            let normalized = box.enumerated().map { Float($0.element / Double($0.offset % 2 == 0 ? width : height)) }
+            var p = wevis_matte_result()
+            let ok = data.withUnsafeBytes { bytes in
+                prefixTokens.withUnsafeBufferPointer { prefix in
+                    suffix.withUnsafeBufferPointer { suffix in
+                        labels.withUnsafeBufferPointer { labels in
+                            normalized.withUnsafeBufferPointer { box in
+                                wevis_session_matte_one_forward(sess, bytes.bindMemory(to: UInt8.self).baseAddress, data.count,
+                                    prefix.baseAddress, prefix.count, suffix.baseAddress, suffix.count, labels.baseAddress,
+                                    labels.count, box.baseAddress, minPixels, maxPixels, &p, &error, error.count)
+                            }
+                        }
+                    }
+                }
+            }
+            guard ok, let alpha = p.alpha_u8 else { throw WevisError("decoder", wevisErrorText(error)) }
+            defer { wevis_free_matte_result(&p) }
+            let png = try wevisGrayPNG(Data(bytes: alpha, count: Int(p.width) * Int(p.height)), width: Int(p.width), height: Int(p.height))
+            result = ["alpha_base64": png.base64EncodedString(), "box": box, "alpha_width": Int(p.width),
+                      "alpha_height": Int(p.height), "decoder_execution": "Accelerate-FP32-CPU", "decoder_ms": p.decoder_ms]
+            info = vision(p.prefix); forwardMS = p.vlm_forward_ms
+        default:
+            guard let rawReference = request["box"], let raws = request["candidate_boxes"] as? [Any], !raws.isEmpty,
+                  snap.decoderURL != nil else {
+                throw WevisError("invalid_request", "box_score needs an explicit reference box, candidate_boxes and a decoder")
+            }
+            let box = try wevisBox(rawReference, width: width, height: height)
+            let candidates = try raws.map { try wevisBox($0, width: width, height: height) }
+            let ref01 = box.enumerated().map { Float($0.element / Double($0.offset % 2 == 0 ? width : height)) }
+            let coords = candidates.flatMap { $0.enumerated().map { Float($0.element / Double($0.offset % 2 == 0 ? width : height)) } }
+            var p = wevis_box_score_result()
+            let ok = data.withUnsafeBytes { bytes in
+                prefixTokens.withUnsafeBufferPointer { prefix in
+                    suffix.withUnsafeBufferPointer { suffix in
+                        labels.withUnsafeBufferPointer { labels in
+                            ref01.withUnsafeBufferPointer { ref in
+                                coords.withUnsafeBufferPointer { boxes in
+                                    wevis_session_score_boxes(sess, bytes.bindMemory(to: UInt8.self).baseAddress, data.count,
+                                        prefix.baseAddress, prefix.count, suffix.baseAddress, suffix.count, labels.baseAddress,
+                                        labels.count, ref.baseAddress, boxes.baseAddress, Int32(candidates.count),
+                                        minPixels, maxPixels, &p, &error, error.count)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            guard ok else { throw WevisError("decoder", wevisErrorText(error)) }
+            defer { wevis_free_box_score_result(&p) }
+            result = ["reference_box": box, "candidate_boxes": candidates, "best_index": Int(p.best_index),
+                      "mask_masses": Array(UnsafeBufferPointer(start: p.mask_masses, count: Int(p.n_candidates))),
+                      "mass_shares": Array(UnsafeBufferPointer(start: p.mass_shares, count: Int(p.n_candidates))),
+                      "score_semantics": "single_reference_mask_mass_share", "decoder_ms": p.decoder_ms]
+            info = vision(p.prefix); forwardMS = p.vlm_forward_ms
+        }
+        return ["schema": "wevisone-primitive/v1", "ok": true, "primitive": name,
+                "image": ["sha256": imageSHA, "width": width, "height": height], "select": select,
+                "result": result, "model": identity(sess, snap), "vision": info,
+                "timing": ["forward_ms": forwardMS, "request_wall_ms": elapsed(start)]]
+    }
+}

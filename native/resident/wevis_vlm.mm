@@ -1,0 +1,2758 @@
+// Native WeVisOne-VL-2B: Qwen3-VL vision tower (24 blocks, four pre-merge mergers), the
+// 28-layer Qwen3-VL language tower over a per-image prefix KV cache, the untied lm_head, and
+// the WeVisOneMaskDecoder driven by captured <OBJ> states.
+//
+// This file is the engine behind wevis_vlm.h. It dispatches exactly the kernels in
+// wevis_kernels.metal (which includes Imagineer's MSL primitives by reference), so every
+// arithmetic boundary here is a boundary those kernels already hold.
+//
+// Weights: the released model.safetensors is mmap'd PROT_READ / MAP_PRIVATE over its
+// page-rounded length and wrapped once in a single MTLBuffer with
+// newBufferWithBytesNoCopy. Every tensor is then bound with setBuffer:offset:atIndex: at its
+// safetensors payload offset; those offsets are all multiples of 16 in this archive (each
+// tensor's byte length is a multiple of 16). A tensor that ever failed a 16-byte payload
+// offset is staged into its own shared MTLBuffer instead, so a repacked archive cannot
+// silently mis-bind.
+//
+// Image prompt contract (checked against transformers 5.19 get_rope_index and
+// Qwen2VLImageProcessor.patchify):
+//   prefix = system_and_vision_start_tokens, merged_tokens <|image_pad|> rows, <|vision_end|>
+//            (prefix_tokens = S + merged_tokens + 1)
+//   suffix = vision_end_and_task_tokens, then whatever a step appends. A leading
+//            <|vision_end|> in that list is the prefix's closing token, not a second one, so
+//            both call conventions assemble the same sequence.
+//   M-RoPE: text token i < S gets (i, i, i); merged token (y, x) gets (S, S + y, S + x);
+//           <|vision_end|> gets S + max(Hm, Wm) on all three axes, and text then resumes at
+//           that position + 1, which is prefix_next_mrope_pos.
+//
+// Sessions are not reentrant: the image cache and the session KV scratch belong to the
+// runtime, so a caller serialises its own calls (the same rule the Mask2Alpha engine states).
+//
+// Cached state is bound to what actually produced it. An image entry is keyed by the model
+// digest, the preprocessing identity below, the image digest and the pixel budget, and it records
+// the exact system_and_vision_start token list its prefix KV was built from. The image-derived
+// half (ViT taps, 1024 canvas, geometry) is a pure function of that key, so the mask-decoder path
+// looks an entry up by the key alone and finds exactly one. A request whose prefix token list
+// differs cannot reuse the entry: it is dropped and rebuilt, never reused with a foreign KV.
+//
+// Cancellation: the caller binds a flag with set_cancellation_flag() and keeps it bound while it
+// owns the runtime. Every command buffer is checked before its commit (an uncommitted buffer is
+// released and runs nothing) and after its completion (the wait has already happened, so no GPU
+// work is ever abandoned), each decode iteration, and on both sides of the mask decoder. A
+// cancelled prefix is never inserted into the cache.
+//
+// Resource model: this engine is a classic tracked-resource Metal host. Shaders are compiled as
+// Metal 4.1 (see the Makefile) but every buffer is an MTLBuffer whose memory the CPU mmaps or
+// allocates, every submission is an MTLCommandQueue command buffer, and resource lifetime is
+// Metal's own residency tracking through those references. There is no MTL4 queue, no argument
+// table, no residency set and no explicit hazard-tracking opt-out here: the dispatches of one
+// encoder are ordered by Metal's default hazard tracking of these tracked buffers, exactly like
+// any other classic MTLCommandQueue client.
+
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <Metal/Metal.h>
+
+#include <CommonCrypto/CommonDigest.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "wevis_vlm.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace {
+
+// ---------------------------------------------------------------------------------------------
+// Pinned geometry: released config.json / processor_config.json values and the shapes of
+// model.safetensors. Every tensor bind re-checks the byte count those shapes imply.
+// ---------------------------------------------------------------------------------------------
+constexpr int kVisionDepth = 24;
+constexpr int kVisionHidden = 1024;
+constexpr int kVisionIntermediate = 4096;
+constexpr int kVisionHeads = 16;
+constexpr int kVisionHeadDimension = 64;
+constexpr int kPatchVector = 3 * 2 * 16 * 16; // channel * temporal * 16 * 16
+constexpr int kPatchSize = 16;
+constexpr int kMergeSize = 2;
+constexpr int kPositionTableSide = 48; // pos_embed 2304 rows = 48 x 48
+constexpr int kMergeFactor = kPatchSize * kMergeSize;
+
+constexpr int kLanguageLayers = 28;
+constexpr int kLanguageHidden = 2048;
+constexpr int kLanguageIntermediate = 6144;
+constexpr int kLanguageHeads = 16;
+constexpr int kKeyValueHeads = 8;
+constexpr int kLanguageHeadDimension = 128;
+constexpr int kVocabulary = 152680;
+constexpr int kKeyValueWidth = kKeyValueHeads * kLanguageHeadDimension; // 1024, the KV row width
+
+constexpr int kCanvas = 1024; // mask decoder stem canvas
+
+constexpr int32_t kImagePadToken = 151655;
+constexpr int32_t kVisionEndToken = 151653;
+// The two ids in generation_config.json eos_token_id: <|im_end|> and <|endoftext|> (which is also
+// the pad id). 151645 was previously named kImageEndToken, which named a token that does not
+// exist in this vocabulary: 151645 is <|im_end|>.
+constexpr int32_t kImEndToken = 151645;
+constexpr int32_t kEndOfTextToken = 151643;
+constexpr int32_t kCoordBaseToken = 151669;
+constexpr int32_t kCoordTokenCount = 1001;
+constexpr int32_t kRefToken = 152670;
+constexpr int32_t kRefEndToken = 152671;
+constexpr int32_t kBoxToken = 152672;
+constexpr int32_t kPointToken = 152674;
+constexpr int32_t kObjToken = 152678;
+constexpr int32_t kLastSpecialToken = 152678; // top of the exempt repetition-penalty range
+
+// Explicit absence, in the exact shape the released grammar admits it: WevisTokens.swift treats an
+// answer, or a <box>/<point> body, whose decoded text is "none" or "null" after whitespace
+// trimming, compared case-insensitively, as an explicit absence. The installed tokenizer.json
+// (sha256 3bb172429b952469b51c64783f52fa01c26d1b30f1f31a4693e385a43f9cfc5e) carries exactly these
+// sixteen single tokens whose decoded text, whitespace stripped, is one of those two words, so this
+// is every single-token absence spelling in the vocabulary and one forward sees all of them at a
+// divergence row. The comment after each id is the text the token decodes to, with a leading space
+// or tab spelled out because the parser trims it before comparing.
+// A spelling that needs several tokens (for example "no" + "ne") is not a single alternative at
+// one row: it stays in the unlabelled remainder and is never folded into the absence mass.
+constexpr int32_t kAbsenceTokens[] = {
+    845 /* " null" */,    1770 /* " NULL" */,  2240 /* " None" */,  2921 /* "null" */,
+    3280 /* "Null" */,    4064 /* "None" */,   4576 /* "NULL" */,   6697 /* "none" */,
+    6857 /* " none" */,   18084 /* " Null" */, 31190 /* "\tNULL" */, 40910 /* "\tNull" */,
+    42869 /* " NONE" */,  45425 /* "NONE" */,   60274 /* "\tnull" */, 84754 /* "\tNone" */};
+constexpr int kAbsenceTokenCount =
+    static_cast<int>(sizeof(kAbsenceTokens) / sizeof(kAbsenceTokens[0]));
+// Slack for the [0, 1] checks on the presence masses below. A softmax row sums to one in exact
+// arithmetic, so a subset can land a few ulps above one when the rest of the row underflows to
+// zero; widening the bound by this much keeps that rounding from stopping a call while a real
+// scoping bug still fails. It widens the check only: no reported mass is rewritten by it.
+constexpr double kProbabilitySlack = 1e-12;
+
+constexpr float kLayerNormEpsilon = 1e-6f;
+constexpr float kRmsEpsilon = 1e-6f;
+// wevis_vision_attention_online_bf16 holds the 1 / sqrt(64) vision scale itself.
+constexpr float kLanguageScoreScale = 0.0883883476f; // 1 / sqrt(128)
+constexpr float kRopeTheta = 5000000.0f;
+
+// imagineer_causal_gqa_attention_bf16 keeps its scores in a fixed threadgroup array and
+// returns without computing anything above this key count, so the runtime refuses instead.
+constexpr int kAttentionKeyCapacity = 8192;
+constexpr size_t kImageCacheCapacity = 4;
+
+const char *const kPinnedModelSha256 =
+    "5a843ab41b29946a712608a8f27e04149c5923d979d93973dac14ca4565f5f9e";
+constexpr size_t kPinnedTensorCount = 626;
+
+// Identity of the host-side preprocessing that produces every cached image plane: the CGBitmap
+// sRGB/upright decode, Pillow's bicubic (a = -0.5) resampler for both the model grid and the
+// 1024 canvas, the factor-32 smart_resize, the (channel, temporal, 16, 16) patch packing with the
+// fused (pixel - 127.5) / 127.5 normalisation rounded once to BF16, and the CHW [0, 1] canvas the
+// mask decoder consumes. Change any of those arithmetic steps and this string must change with
+// them, because the cached taps and canvas are only valid for this exact chain.
+const char *const kPreprocessingIdentity =
+    "decode=cgimage-srgb-upright|resize=pillow-bicubic-a-0.5|grid=factor32-smart-resize"
+    "|patch=chw-3x2x16x16-(p-127.5)/127.5-bf16|canvas=bicubic-1024-rgb01-chw";
+
+const char *const kNameLanguageNorm = "model.language_model.norm.weight";
+const char *const kNameLmHead = "lm_head.weight";
+const char *const kNameEmbedding = "model.language_model.embed_tokens.weight";
+const char *const kNamePatchWeight = "model.visual.patch_embed.proj.weight";
+const char *const kNamePatchBias = "model.visual.patch_embed.proj.bias";
+const char *const kNamePositionTable = "model.visual.pos_embed.weight";
+const char *const kNameFinalMerger = "model.visual.merger";
+const char *const kNameDeepstackMerger = "model.visual.deepstack_merger_list";
+
+// Pre-merge ViT taps the mask decoder consumes, in the order wevis_decoder.h documents.
+const int kTapBlocks[4] = {5, 11, 17, 23};
+const int kDeepstackBlocks[3] = {5, 11, 17};
+
+// ---------------------------------------------------------------------------------------------
+// Kernel parameter blocks; byte-identical to the structs in the MSL sources.
+// ---------------------------------------------------------------------------------------------
+struct LinearParameters {
+    uint32_t rows;
+    uint32_t columns;
+    uint32_t inner;
+    uint32_t reserved;
+};
+
+struct TextVisionParameters {
+    uint32_t patchCount;
+    uint32_t imageCount;
+    uint32_t maximumImagePatches;
+    uint32_t hiddenSize;
+    uint32_t headCount;
+    uint32_t headDimension;
+    uint32_t mergedTokenCount;
+    uint32_t reserved;
+};
+
+struct CausalAttentionParameters {
+    uint32_t queryCount;
+    uint32_t keyCount;
+    uint32_t queryHeads;
+    uint32_t keyValueHeads;
+    uint32_t headDimension;
+    uint32_t queryPositionOffset;
+    float scoreScale;
+    uint32_t causal;
+};
+
+struct TextMropeParameters {
+    uint32_t sequence;
+    uint32_t heads;
+    uint32_t headDimension;
+    uint32_t reserved;
+};
+
+struct WeVisUnshuffleTapParameters {
+    uint32_t gridH;
+    uint32_t gridW;
+    uint32_t hiddenSize;
+    uint32_t reserved;
+};
+
+struct NativeTextScatterParameters {
+    uint32_t tokenCount;
+    uint32_t width;
+    uint32_t sequenceLength;
+    uint32_t reserved;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Numeric helpers
+// ---------------------------------------------------------------------------------------------
+[[noreturn]] void fail(const std::string &message) { throw std::runtime_error(message); }
+
+inline int64_t ceilDiv(int64_t value, int64_t divisor) { return (value + divisor - 1) / divisor; }
+
+// Round-to-nearest-even BF16 conversion, matching the MSL `bfloat(float)` boundary and
+// PyTorch's BF16 cast: NaN stays a quiet NaN, infinities stay infinities.
+inline uint16_t bf16FromFloat(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    if ((bits & 0x7F800000u) == 0x7F800000u) {
+        if ((bits & 0x007FFFFFu) != 0u) bits = 0x7FC00000u;
+    } else {
+        bits += 0x7FFFu + ((bits >> 16) & 1u);
+    }
+    return static_cast<uint16_t>(bits >> 16);
+}
+
+inline float floatFromBf16(uint16_t value) {
+    const uint32_t bits = static_cast<uint32_t>(value) << 16;
+    float result;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
+}
+
+inline uint8_t clip8(double value) {
+    const long rounded = lround(value);
+    if (rounded < 0) return 0;
+    if (rounded > 255) return 255;
+    return static_cast<uint8_t>(rounded);
+}
+
+std::string sha256Hex(const void *bytes, size_t size) {
+    CC_SHA256_CTX context;
+    CC_SHA256_Init(&context);
+    const uint8_t *cursor = static_cast<const uint8_t *>(bytes);
+    while (size > 0) {
+        const CC_LONG chunk = static_cast<CC_LONG>(std::min<size_t>(size, size_t(1) << 24));
+        CC_SHA256_Update(&context, cursor, chunk);
+        cursor += chunk;
+        size -= chunk;
+    }
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &context);
+    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    for (int index = 0; index < CC_SHA256_DIGEST_LENGTH; ++index) {
+        snprintf(hex + index * 2, 3, "%02x", digest[index]);
+    }
+    return std::string(hex, CC_SHA256_DIGEST_LENGTH * 2);
+}
+
+using Clock = std::chrono::steady_clock;
+
+double millisecondsSince(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Image decode: PNG/JPEG/BMP -> upright sRGB RGB8 at the source pixel size.
+// ---------------------------------------------------------------------------------------------
+struct Rgb8Image {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> pixels; // width * height * 3
+};
+
+bool decodeImage(const uint8_t *bytes, size_t length, Rgb8Image &out, std::string &error) {
+    if (bytes == nullptr || length == 0) {
+        error = "image bytes are empty";
+        return false;
+    }
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:length freeWhenDone:NO];
+        CGImageSourceRef source = CGImageSourceCreateWithData((CFDataRef)data, nullptr);
+        if (source == nullptr) {
+            error = "image does not decode as an image source";
+            return false;
+        }
+        CFStringRef type = CGImageSourceGetType(source);
+        const bool knownType = type != nullptr
+            && (CFStringCompare(type, CFSTR("public.png"), 0) == kCFCompareEqualTo
+                || CFStringCompare(type, CFSTR("public.jpeg"), 0) == kCFCompareEqualTo
+                || CFStringCompare(type, CFSTR("com.microsoft.bmp"), 0) == kCFCompareEqualTo);
+        if (!knownType) {
+            CFRelease(source);
+            error = "image must be PNG, JPEG or BMP";
+            return false;
+        }
+        NSDictionary *properties =
+            CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr));
+        NSNumber *widthNumber = properties[(NSString *)kCGImagePropertyPixelWidth];
+        NSNumber *heightNumber = properties[(NSString *)kCGImagePropertyPixelHeight];
+        if (widthNumber == nil || heightNumber == nil) {
+            CFRelease(source);
+            error = "image properties do not report a pixel size";
+            return false;
+        }
+        const int width = widthNumber.intValue;
+        const int height = heightNumber.intValue;
+        if (width <= 0 || height <= 0) {
+            CFRelease(source);
+            error = "image pixel size is not positive";
+            return false;
+        }
+        NSNumber *orientation = properties[(NSString *)kCGImagePropertyOrientation];
+        if (orientation != nil && orientation.intValue != 1) {
+            CFRelease(source);
+            error = "image carries a non-upright EXIF orientation; normalize its pixels first";
+            return false;
+        }
+        CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, nullptr);
+        CFRelease(source);
+        if (image == nullptr) {
+            error = "image does not decode to pixels";
+            return false;
+        }
+        out.width = width;
+        out.height = height;
+        // Core Graphics has no 24-bit RGB bitmap context here, so the draw target is 32-bit
+        // RGBX and the unused channel is dropped afterwards. kCGBlendModeCopy keeps a source
+        // alpha channel from being composited over anything.
+        std::vector<uint8_t> rgba(static_cast<size_t>(width) * static_cast<size_t>(height) * 4, 0);
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (space == nullptr) {
+            CGImageRelease(image);
+            error = "sRGB colour space is unavailable";
+            return false;
+        }
+        CGContextRef context = CGBitmapContextCreate(
+            rgba.data(), static_cast<size_t>(width), static_cast<size_t>(height), 8,
+            static_cast<size_t>(width) * 4, space,
+            (CGBitmapInfo)(kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big));
+        CGColorSpaceRelease(space);
+        if (context == nullptr) {
+            CGImageRelease(image);
+            error = "32-bit RGBX bitmap context is unavailable";
+            return false;
+        }
+        CGContextSetBlendMode(context, kCGBlendModeCopy);
+        // A CGBitmapContext stores row 0 at the top, so drawing without a flip keeps the rows in
+        // file order.
+        CGContextDrawImage(
+            context, CGRectMake(0.0, 0.0, static_cast<CGFloat>(width), static_cast<CGFloat>(height)),
+            image);
+        CGContextRelease(context);
+        CGImageRelease(image);
+        out.pixels.assign(static_cast<size_t>(width) * static_cast<size_t>(height) * 3, 0);
+        const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+        for (size_t index = 0; index < count; ++index) {
+            out.pixels[index * 3] = rgba[index * 4];
+            out.pixels[index * 3 + 1] = rgba[index * 4 + 1];
+            out.pixels[index * 3 + 2] = rgba[index * 4 + 2];
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pillow bicubic resampling (a = -0.5), separable, one uint8 rounding per pass.
+// ---------------------------------------------------------------------------------------------
+double bicubicWeight(double x) {
+    const double a = -0.5;
+    if (x < 0.0) x = -x;
+    if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+    if (x < 2.0) return (((x - 5.0) * x + 8.0) * x - 4.0) * a;
+    return 0.0;
+}
+
+struct Contrib {
+    int start = 0;
+    std::vector<float> weights;
+};
+
+void precomputeContribs(int inSize, int outSize, std::vector<Contrib> &contribs) {
+    contribs.assign(static_cast<size_t>(outSize), Contrib());
+    const double scale = static_cast<double>(inSize) / static_cast<double>(outSize);
+    const double filterScale = scale < 1.0 ? 1.0 : scale;
+    const double support = 2.0 * filterScale;
+    for (int out = 0; out < outSize; ++out) {
+        const double center = (static_cast<double>(out) + 0.5) * scale;
+        int start = static_cast<int>(center - support + 0.5);
+        if (start < 0) start = 0;
+        int end = static_cast<int>(center + support + 0.5);
+        if (end > inSize) end = inSize;
+        if (end <= start) {
+            start = std::min(std::max(start, 0), std::max(inSize - 1, 0));
+            end = start + 1;
+        }
+        Contrib &contrib = contribs[static_cast<size_t>(out)];
+        contrib.start = start;
+        contrib.weights.resize(static_cast<size_t>(end - start));
+        double total = 0.0;
+        for (int index = 0; index < end - start; ++index) {
+            const double weight = bicubicWeight(
+                (static_cast<double>(index + start) + 0.5 - center) / filterScale);
+            contrib.weights[static_cast<size_t>(index)] = static_cast<float>(weight);
+            total += weight;
+        }
+        if (total != 0.0) {
+            for (float &weight : contrib.weights) {
+                weight = static_cast<float>(static_cast<double>(weight) / total);
+            }
+        }
+    }
+}
+
+void resampleRgbBicubic(const uint8_t *source, int sourceWidth, int sourceHeight,
+                        uint8_t *destination, int destinationWidth, int destinationHeight) {
+    std::vector<Contrib> horizontal;
+    std::vector<Contrib> vertical;
+    precomputeContribs(sourceWidth, destinationWidth, horizontal);
+    precomputeContribs(sourceHeight, destinationHeight, vertical);
+    std::vector<uint8_t> intermediate(
+        static_cast<size_t>(sourceHeight) * static_cast<size_t>(destinationWidth) * 3);
+    for (int y = 0; y < sourceHeight; ++y) {
+        const uint8_t *row = source + static_cast<size_t>(y) * static_cast<size_t>(sourceWidth) * 3;
+        uint8_t *outRow = intermediate.data()
+            + static_cast<size_t>(y) * static_cast<size_t>(destinationWidth) * 3;
+        for (int x = 0; x < destinationWidth; ++x) {
+            const Contrib &contrib = horizontal[static_cast<size_t>(x)];
+            for (int channel = 0; channel < 3; ++channel) {
+                double sum = 0.0;
+                for (size_t index = 0; index < contrib.weights.size(); ++index) {
+                    sum += static_cast<double>(contrib.weights[index])
+                        * static_cast<double>(row[(static_cast<size_t>(contrib.start) + index) * 3
+                                                  + static_cast<size_t>(channel)]);
+                }
+                outRow[static_cast<size_t>(x) * 3 + static_cast<size_t>(channel)] = clip8(sum);
+            }
+        }
+    }
+    for (int y = 0; y < destinationHeight; ++y) {
+        const Contrib &contrib = vertical[static_cast<size_t>(y)];
+        uint8_t *outRow =
+            destination + static_cast<size_t>(y) * static_cast<size_t>(destinationWidth) * 3;
+        for (int x = 0; x < destinationWidth; ++x) {
+            for (int channel = 0; channel < 3; ++channel) {
+                double sum = 0.0;
+                for (size_t index = 0; index < contrib.weights.size(); ++index) {
+                    sum += static_cast<double>(contrib.weights[index])
+                        * static_cast<double>(
+                            intermediate[((static_cast<size_t>(contrib.start) + index)
+                                          * static_cast<size_t>(destinationWidth)
+                                          + static_cast<size_t>(x))
+                                             * 3
+                                         + static_cast<size_t>(channel)]);
+                }
+                outRow[static_cast<size_t>(x) * 3 + static_cast<size_t>(channel)] = clip8(sum);
+            }
+        }
+    }
+}
+
+// Bilinear with align_corners = false, the mapping torch's
+// F.interpolate(mode="bilinear", align_corners=False) uses for the mask upsample.
+void resampleBilinearFloat(const float *source, int sourceWidth, int sourceHeight, float *destination,
+                           int destinationWidth, int destinationHeight) {
+    const double scaleX = static_cast<double>(sourceWidth) / static_cast<double>(destinationWidth);
+    const double scaleY = static_cast<double>(sourceHeight) / static_cast<double>(destinationHeight);
+    for (int y = 0; y < destinationHeight; ++y) {
+        double sourceY = (static_cast<double>(y) + 0.5) * scaleY - 0.5;
+        if (sourceY < 0.0) sourceY = 0.0;
+        if (sourceY > static_cast<double>(sourceHeight - 1)) {
+            sourceY = static_cast<double>(sourceHeight - 1);
+        }
+        const int y0 = static_cast<int>(std::floor(sourceY));
+        const int y1 = std::min(y0 + 1, sourceHeight - 1);
+        const double fy = sourceY - static_cast<double>(y0);
+        for (int x = 0; x < destinationWidth; ++x) {
+            double sourceX = (static_cast<double>(x) + 0.5) * scaleX - 0.5;
+            if (sourceX < 0.0) sourceX = 0.0;
+            if (sourceX > static_cast<double>(sourceWidth - 1)) {
+                sourceX = static_cast<double>(sourceWidth - 1);
+            }
+            const int x0 = static_cast<int>(std::floor(sourceX));
+            const int x1 = std::min(x0 + 1, sourceWidth - 1);
+            const double fx = sourceX - static_cast<double>(x0);
+            const double top = (1.0 - fx) * static_cast<double>(source[y0 * sourceWidth + x0])
+                + fx * static_cast<double>(source[y0 * sourceWidth + x1]);
+            const double bottom = (1.0 - fx) * static_cast<double>(source[y1 * sourceWidth + x0])
+                + fx * static_cast<double>(source[y1 * sourceWidth + x1]);
+            destination[static_cast<size_t>(y) * destinationWidth + x]
+                = static_cast<float>((1.0 - fy) * top + fy * bottom);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Qwen3-VL smart_resize: factor 32, round half to even, min/max pixel budget.
+// ---------------------------------------------------------------------------------------------
+bool smartResize(int height, int width, int factor, int minPixels, int maxPixels, int &outHeight,
+                 int &outWidth, std::string &error) {
+    if (height <= 0 || width <= 0) {
+        error = "image pixel size is not positive";
+        return false;
+    }
+    const double ratio = static_cast<double>(std::max(height, width))
+        / static_cast<double>(std::min(height, width));
+    if (!(ratio <= 200.0)) {
+        error = "image absolute aspect ratio exceeds 200";
+        return false;
+    }
+    if (minPixels <= 0 || maxPixels < minPixels) {
+        error = "min_pixels must be positive and must not exceed max_pixels";
+        return false;
+    }
+    int heightBar = static_cast<int>(std::nearbyint(static_cast<double>(height) / factor)) * factor;
+    int widthBar = static_cast<int>(std::nearbyint(static_cast<double>(width) / factor)) * factor;
+    const double pixels = static_cast<double>(heightBar) * static_cast<double>(widthBar);
+    if (pixels > static_cast<double>(maxPixels)) {
+        const double beta = std::sqrt(static_cast<double>(height) * static_cast<double>(width)
+                                      / static_cast<double>(maxPixels));
+        heightBar = std::max(
+            factor,
+            static_cast<int>(std::floor(static_cast<double>(height) / beta / factor)) * factor);
+        widthBar = std::max(
+            factor,
+            static_cast<int>(std::floor(static_cast<double>(width) / beta / factor)) * factor);
+    } else if (pixels < static_cast<double>(minPixels)) {
+        const double beta = std::sqrt(static_cast<double>(minPixels)
+                                      / (static_cast<double>(height) * static_cast<double>(width)));
+        heightBar = static_cast<int>(std::ceil(static_cast<double>(height) * beta / factor)) * factor;
+        widthBar = static_cast<int>(std::ceil(static_cast<double>(width) * beta / factor)) * factor;
+    }
+    if (heightBar <= 0 || widthBar <= 0) {
+        error = "smart_resize produced a non-positive size";
+        return false;
+    }
+    outHeight = heightBar;
+    outWidth = widthBar;
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Patch packing. Qwen3-VL flattens patches in [h/2, w/2, 2, 2] block-local order and each
+// patch vector is (channel, temporal, 16, 16) of (pixel / 127.5 - 1), BF16.
+// ---------------------------------------------------------------------------------------------
+// transformers 5.19 fuses rescale and normalize (image_processing_backends
+// `_fuse_mean_std_and_rescale_factor`): mean and std become `mean * (1 / rescale_factor)`, so the
+// released arithmetic is `(pixel - 127.5) / 127.5`, rounded once to BF16 by the model's cast.
+// This reproduces the released processor's BF16 patch words exactly.
+constexpr float kNormalizeOffset = 127.5f;
+
+void packPatches(const uint8_t *rgb, int targetWidth, int gridHeight, int gridWidth,
+                 std::vector<uint16_t> &out) {
+    const int blocksWide = gridWidth / kMergeSize;
+    const size_t patches = static_cast<size_t>(gridHeight) * static_cast<size_t>(gridWidth);
+    out.assign(patches * kPatchVector, 0);
+    for (int blockY = 0; blockY < gridHeight / kMergeSize; ++blockY) {
+        for (int blockX = 0; blockX < blocksWide; ++blockX) {
+            for (int localY = 0; localY < kMergeSize; ++localY) {
+                for (int localX = 0; localX < kMergeSize; ++localX) {
+                    const size_t patchIndex =
+                        ((static_cast<size_t>(blockY) * blocksWide + blockX) * kMergeSize + localY)
+                            * kMergeSize
+                        + localX;
+                    const int rowBase = (blockY * kMergeSize + localY) * kPatchSize;
+                    const int colBase = (blockX * kMergeSize + localX) * kPatchSize;
+                    uint16_t *destination = out.data() + patchIndex * kPatchVector;
+                    for (int channel = 0; channel < 3; ++channel) {
+                        for (int temporal = 0; temporal < 2; ++temporal) {
+                            for (int h = 0; h < kPatchSize; ++h) {
+                                const size_t sourceRow =
+                                    static_cast<size_t>(rowBase + h) * static_cast<size_t>(targetWidth);
+                                for (int w = 0; w < kPatchSize; ++w) {
+                                    const uint8_t pixel =
+                                        rgb[(sourceRow + static_cast<size_t>(colBase + w)) * 3
+                                            + static_cast<size_t>(channel)];
+                                    const size_t inner =
+                                        (static_cast<size_t>(channel) * 2
+                                         + static_cast<size_t>(temporal)) * 256
+                                        + static_cast<size_t>(h) * 16 + static_cast<size_t>(w);
+                                    destination[inner] = bf16FromFloat(
+                                        (static_cast<float>(pixel) - kNormalizeOffset)
+                                        / kNormalizeOffset);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Learned positions: the 48 x 48 table sampled with the corner pairing, weights and
+// interpolation order imagineer_text_vision_add_position_bf16 applies.
+void visionPositionCorners(int gridHeight, int gridWidth, std::vector<uint32_t> &cornerIndices,
+                           std::vector<float> &cornerWeights) {
+    cornerIndices.clear();
+    cornerWeights.clear();
+    cornerIndices.reserve(static_cast<size_t>(gridHeight) * gridWidth * 4);
+    cornerWeights.reserve(static_cast<size_t>(gridHeight) * gridWidth * 4);
+    const int blocksWide = gridWidth / kMergeSize;
+    for (int blockY = 0; blockY < gridHeight / kMergeSize; ++blockY) {
+        for (int blockX = 0; blockX < blocksWide; ++blockX) {
+            for (int localY = 0; localY < kMergeSize; ++localY) {
+                for (int localX = 0; localX < kMergeSize; ++localX) {
+                    const int h = blockY * kMergeSize + localY;
+                    const int w = blockX * kMergeSize + localX;
+                    const float highY = gridHeight == 1
+                        ? 0.0f
+                        : static_cast<float>(h) * 47.0f / static_cast<float>(gridHeight - 1);
+                    const float wideX = gridWidth == 1
+                        ? 0.0f
+                        : static_cast<float>(w) * 47.0f / static_cast<float>(gridWidth - 1);
+                    const int h0 = static_cast<int>(std::floor(highY));
+                    const int w0 = static_cast<int>(std::floor(wideX));
+                    const int h1 = std::min(h0 + 1, kPositionTableSide - 1);
+                    const int w1 = std::min(w0 + 1, kPositionTableSide - 1);
+                    const float hFraction = highY - static_cast<float>(h0);
+                    const float wFraction = wideX - static_cast<float>(w0);
+                    cornerIndices.push_back(static_cast<uint32_t>(h0 * kPositionTableSide + w0));
+                    cornerIndices.push_back(static_cast<uint32_t>(h0 * kPositionTableSide + w1));
+                    cornerIndices.push_back(static_cast<uint32_t>(h1 * kPositionTableSide + w0));
+                    cornerIndices.push_back(static_cast<uint32_t>(h1 * kPositionTableSide + w1));
+                    cornerWeights.push_back((1.0f - hFraction) * (1.0f - wFraction));
+                    cornerWeights.push_back((1.0f - hFraction) * wFraction);
+                    cornerWeights.push_back(hFraction * (1.0f - wFraction));
+                    cornerWeights.push_back(hFraction * wFraction);
+                }
+            }
+        }
+    }
+}
+
+// M-RoPE for the cached prefix: S text tokens, the merged image grid, then <|vision_end|>.
+void prefixPositions(int textTokens, int mergedHeight, int mergedWidth,
+                     std::vector<uint32_t> &positions, int &nextPosition) {
+    const size_t merged = static_cast<size_t>(mergedHeight) * static_cast<size_t>(mergedWidth);
+    positions.assign((static_cast<size_t>(textTokens) + merged + 1) * 3, 0);
+    uint32_t *cursor = positions.data();
+    for (int token = 0; token < textTokens; ++token) {
+        for (int axis = 0; axis < 3; ++axis) cursor[axis] = static_cast<uint32_t>(token);
+        cursor += 3;
+    }
+    const uint32_t origin = static_cast<uint32_t>(textTokens);
+    for (int y = 0; y < mergedHeight; ++y) {
+        for (int x = 0; x < mergedWidth; ++x) {
+            cursor[0] = origin;
+            cursor[1] = origin + static_cast<uint32_t>(y);
+            cursor[2] = origin + static_cast<uint32_t>(x);
+            cursor += 3;
+        }
+    }
+    const uint32_t end =
+        origin + static_cast<uint32_t>(std::max(mergedHeight, mergedWidth));
+    cursor[0] = end;
+    cursor[1] = end;
+    cursor[2] = end;
+    nextPosition = static_cast<int>(end) + 1;
+}
+
+// Quantised coordinate bin for a normalised value: trainer/wevis uses Python's `round`, which is
+// round half to even, so a tie keeps the even bin.
+int32_t coordinateBin(float value) {
+    if (!std::isfinite(value) || value < 0.0f || value > 1.0f) {
+        fail("normalized coordinates must be finite and inside [0, 1]");
+    }
+    const long bin = static_cast<long>(std::nearbyint(static_cast<double>(value) * 1000.0));
+    return static_cast<int32_t>(std::min<long>(1000, std::max<long>(0, bin)));
+}
+
+// Distinct token ids already consumed, in first-seen order: the repetition penalty visits each
+// id once, exactly as a gather/scatter over a duplicated index list does.
+struct SeenTokens {
+    std::vector<uint8_t> seen;
+    std::vector<int32_t> order;
+
+    explicit SeenTokens(int vocabulary) : seen(static_cast<size_t>(vocabulary), 0) {
+        order.reserve(1024);
+    }
+
+    void observe(int32_t token) {
+        if (token < 0 || static_cast<size_t>(token) >= seen.size()) return;
+        if (seen[static_cast<size_t>(token)] != 0) return;
+        seen[static_cast<size_t>(token)] = 1;
+        order.push_back(token);
+    }
+};
+
+// Greedy argmax over the raw logits with the exempt repetition penalty applied in place.
+// Ties keep the lowest id, which is torch.argmax's rule.
+int32_t sampleGreedy(float *logits, int vocabulary, const SeenTokens &seen, float penalty,
+                     bool exemptCoordinates) {
+    for (int32_t token : seen.order) {
+        if (exemptCoordinates && token >= kCoordBaseToken && token <= kLastSpecialToken) continue;
+        const float value = logits[token];
+        logits[token] = value < 0.0f ? value * penalty : value / penalty;
+    }
+    int32_t best = 0;
+    float bestValue = logits[0];
+    for (int index = 1; index < vocabulary; ++index) {
+        if (logits[index] > bestValue) {
+            bestValue = logits[index];
+            best = index;
+        }
+    }
+    return best;
+}
+
+void softmaxRow(const float *logits, int vocabulary, std::vector<double> &probabilities) {
+    double maximum = -INFINITY;
+    for (int index = 0; index < vocabulary; ++index) {
+        if (logits[index] > maximum) maximum = static_cast<double>(logits[index]);
+    }
+    probabilities.assign(static_cast<size_t>(vocabulary), 0.0);
+    double total = 0.0;
+    for (int index = 0; index < vocabulary; ++index) {
+        const double value = std::exp(static_cast<double>(logits[index]) - maximum);
+        probabilities[static_cast<size_t>(index)] = value;
+        total += value;
+    }
+    if (!(total > 0.0)) fail("softmax denominator is not positive");
+    for (int index = 0; index < vocabulary; ++index) {
+        probabilities[static_cast<size_t>(index)] /= total;
+    }
+}
+
+bool isAbsenceToken(int32_t token) {
+    for (int index = 0; index < kAbsenceTokenCount; ++index) {
+        if (kAbsenceTokens[index] == token) return true;
+    }
+    return false;
+}
+
+// Sum of the absence-token probabilities at one row. Each id belongs to the absence contract, so
+// an id outside the row, a duplicate entry or a non-probability total is a programming error and
+// fails the call rather than silently reading as zero.
+double absenceMass(const std::vector<double> &probabilities) {
+    double mass = 0.0;
+    for (int index = 0; index < kAbsenceTokenCount; ++index) {
+        const int32_t token = kAbsenceTokens[index];
+        if (token < 0 || static_cast<size_t>(token) >= probabilities.size()) {
+            fail("absence token id is outside the vocabulary: " + std::to_string(token));
+        }
+        for (int earlier = 0; earlier < index; ++earlier) {
+            if (kAbsenceTokens[earlier] == token) {
+                fail("duplicate absence token id: " + std::to_string(token));
+            }
+        }
+        mass += probabilities[static_cast<size_t>(token)];
+    }
+    if (!std::isfinite(mass) || mass < 0.0 || mass > 1.0 + kProbabilitySlack) {
+        fail("absence mass is not a probability in [0, 1]: " + std::to_string(mass));
+    }
+    return mass;
+}
+
+// Probability a row puts outside the alternatives it labels: summed over the remaining vocabulary
+// entries instead of subtracting labelled mass from a total of one, so a labelled id that was
+// dropped, or a difference that rounds negative, cannot hide or invent unresolved mass. The
+// labelled set is the absence tokens above, the two `structural` ids and the inclusive
+// rangeFirst..rangeLast id range; pass -1 for an unused id and rangeFirst > rangeLast for an
+// unused range.
+double unlabelledRowMass(const std::vector<double> &probabilities, int32_t structuralFirst,
+                         int32_t structuralSecond, int32_t rangeFirst, int32_t rangeLast) {
+    double mass = 0.0;
+    for (size_t token = 0; token < probabilities.size(); ++token) {
+        const int32_t id = static_cast<int32_t>(token);
+        if (id == structuralFirst || id == structuralSecond) continue;
+        if (id >= rangeFirst && id <= rangeLast) continue;
+        if (isAbsenceToken(id)) continue;
+        mass += probabilities[token];
+    }
+    if (!std::isfinite(mass) || mass < 0.0 || mass > 1.0 + kProbabilitySlack) {
+        fail("unlabelled row mass is not a probability in [0, 1]: " + std::to_string(mass));
+    }
+    return mass;
+}
+
+// Decoder mask logits -> alpha bytes at the source image size: sigmoid on the 1024 canvas, then
+// the same bilinear upsample trainer/wevis uses for `_masks_from_logits`.
+void alphaFromMaskLogits(const float *logits, int canvasWidth, int canvasHeight, int width,
+                         int height, std::vector<uint8_t> &alpha) {
+    const size_t count = static_cast<size_t>(canvasWidth) * static_cast<size_t>(canvasHeight);
+    std::vector<float> probability(count);
+    for (size_t index = 0; index < count; ++index) {
+        probability[index] = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(logits[index]))));
+    }
+    std::vector<float> resized(static_cast<size_t>(width) * static_cast<size_t>(height));
+    resampleBilinearFloat(probability.data(), canvasWidth, canvasHeight, resized.data(), width,
+                          height);
+    alpha.resize(resized.size());
+    for (size_t index = 0; index < resized.size(); ++index) {
+        alpha[index] = clip8(static_cast<double>(resized[index]) * 255.0);
+    }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------------------------
+// Cached image entry: everything a repeated prompt on the same image reuses.
+// ---------------------------------------------------------------------------------------------
+namespace wevis {
+
+struct WeVisTensorSlice {
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+};
+
+struct WeVisImageCacheEntry {
+    // Identity of everything the image-derived planes depend on: the model digest, the
+    // preprocessing identity, the image digest and the pixel budget. Exactly one entry exists per
+    // key, so the mask-decoder lookup is unambiguous.
+    std::string key;
+    // Exact system_and_vision_start token list this entry's prefix KV was built from. A prefix
+    // built for another token list is never reused: the entry is dropped and rebuilt.
+    std::string prefixIdentity;
+    std::string imageSha256;
+    int minPixels = 0;
+    int maxPixels = 0;
+    int sourceWidth = 0;
+    int sourceHeight = 0;
+    int targetWidth = 0;
+    int targetHeight = 0;
+    int gridHeight = 0;
+    int gridWidth = 0;
+    int mergedTokens = 0;
+    int prefixTokens = 0;
+    int prefixNextPosition = 0;
+    uint64_t stamp = 0;
+    std::vector<float> taps[4];   // [1024 * gridHeight * gridWidth] CHW, pre-merge
+    std::vector<float> rgbCanvas; // [3 * 1024 * 1024] CHW in [0, 1]
+    NSMutableArray<id<MTLBuffer>> *keys = nil;   // 28 x [prefixTokens * 1024] BF16
+    NSMutableArray<id<MTLBuffer>> *values = nil; // 28 x [prefixTokens * 1024] BF16
+};
+
+} // namespace wevis
+
+// ---------------------------------------------------------------------------------------------
+// Engine
+// ---------------------------------------------------------------------------------------------
+struct wevis::WeVisNativeRuntime::Impl {
+    // -- device and kernels --------------------------------------------------------------
+    id<MTLDevice> device = nil;
+    id<MTLCommandQueue> queue = nil;
+    std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
+
+    // -- weight archive ------------------------------------------------------------------
+    int weightFd = -1;
+    void *weightBase = nullptr;
+    size_t weightSize = 0;
+    size_t weightMappingSize = 0;
+    id<MTLBuffer> weightBuffer = nil;
+    std::unordered_map<std::string, WeVisTensorSlice> tensors;
+    // Filled only by a bind that cannot use the shared archive buffer, so it stays logically
+    // const while a bind records the staged copy.
+    mutable std::unordered_map<std::string, id<MTLBuffer>> stagedTensors;
+    std::string modelSha256;
+
+    // -- mask decoder --------------------------------------------------------------------
+    WeVisMaskDecoder decoder;
+    std::string decoderSha256;
+    bool digestsVerified = false;
+    bool loaded = false;
+    double loadMilliseconds = 0.0;
+
+    // -- per-image cache -----------------------------------------------------------------
+    std::vector<WeVisImageCacheEntry> imageCache;
+    uint64_t cacheStamp = 0;
+
+    // -- session KV scratch, grown as needed and reused by every call --------------------
+    NSMutableArray<id<MTLBuffer>> *sessionKeys = nil;
+    NSMutableArray<id<MTLBuffer>> *sessionValues = nil;
+    int sessionCapacity = 0;
+
+    Impl() = default;
+    ~Impl() { closeWeights(); }
+
+    Impl(const Impl &) = delete;
+    Impl &operator=(const Impl &) = delete;
+
+    // ---------------------------------------------------------------------------------
+    // Loading
+    // ---------------------------------------------------------------------------------
+    void closeWeights() {
+        weightBuffer = nil;
+        stagedTensors.clear();
+        if (weightBase != nullptr) {
+            munmap(weightBase, weightMappingSize);
+            weightBase = nullptr;
+        }
+        if (weightFd >= 0) {
+            close(weightFd);
+            weightFd = -1;
+        }
+        weightSize = 0;
+        weightMappingSize = 0;
+        tensors.clear();
+    }
+
+    void openWeights(const std::string &path, bool verifyDigest) {
+        closeWeights();
+        weightFd = ::open(path.c_str(), O_RDONLY);
+        if (weightFd < 0) fail(path + ": " + strerror(errno));
+        struct stat status;
+        if (fstat(weightFd, &status) != 0) fail(path + ": " + strerror(errno));
+        if (status.st_size < 8) fail(path + ": archive is shorter than its length field");
+        weightSize = static_cast<size_t>(status.st_size);
+        const size_t pageSize = static_cast<size_t>(getpagesize());
+        weightMappingSize = ceilDiv(static_cast<int64_t>(weightSize), static_cast<int64_t>(pageSize))
+            * pageSize;
+        weightBase = mmap(nullptr, weightMappingSize, PROT_READ, MAP_PRIVATE, weightFd, 0);
+        if (weightBase == MAP_FAILED) {
+            weightBase = nullptr;
+            weightMappingSize = 0;
+            fail(path + ": mmap failed: " + strerror(errno));
+        }
+        modelSha256 = sha256Hex(weightBase, weightSize);
+        if (verifyDigest && modelSha256 != kPinnedModelSha256) {
+            fail(path + ": sha256 " + modelSha256 + " != required " + kPinnedModelSha256);
+        }
+
+        uint64_t headerLength = 0;
+        memcpy(&headerLength, weightBase, sizeof(headerLength));
+        if (headerLength == 0 || headerLength > weightSize - 8) {
+            fail(path + ": safetensors header length is out of bounds");
+        }
+        @autoreleasepool {
+            NSData *headerData = [NSData dataWithBytesNoCopy:(void *)((const uint8_t *)weightBase + 8)
+                                                      length:(NSUInteger)headerLength
+                                                freeWhenDone:NO];
+            NSError *jsonError = nil;
+            id header = [NSJSONSerialization JSONObjectWithData:headerData options:0 error:&jsonError];
+            if (![header isKindOfClass:[NSDictionary class]] || [header count] == 0) {
+                fail(path + ": safetensors header is not a non-empty object");
+            }
+            NSDictionary *root = (NSDictionary *)header;
+            const uint64_t payloadBase = 8 + headerLength;
+            const uint64_t payloadLength = weightSize - payloadBase;
+            for (NSString *name in root) {
+                if ([name isEqualToString:@"__metadata__"]) continue;
+                NSDictionary *entry = root[name];
+                if (![entry isKindOfClass:[NSDictionary class]]) {
+                    fail(path + ": " + name.UTF8String + " header entry is not an object");
+                }
+                if (![(NSString *)entry[@"dtype"] isEqualToString:@"BF16"]) {
+                    fail(path + ": " + name.UTF8String + " is not BF16");
+                }
+                NSArray *offsets = entry[@"data_offsets"];
+                NSArray *shape = entry[@"shape"];
+                if (![offsets isKindOfClass:[NSArray class]] || offsets.count != 2
+                    || ![shape isKindOfClass:[NSArray class]]) {
+                    fail(path + ": " + name.UTF8String + " lacks shape/data_offsets");
+                }
+                uint64_t elements = 1;
+                for (NSNumber *dimension in shape) {
+                    if (![dimension isKindOfClass:[NSNumber class]] || dimension.longLongValue < 0) {
+                        fail(path + ": " + name.UTF8String + " has an invalid shape entry");
+                    }
+                    elements *= static_cast<uint64_t>(dimension.longLongValue);
+                }
+                const long long start = [offsets[0] longLongValue];
+                const long long end = [offsets[1] longLongValue];
+                if (start < 0 || end < start || static_cast<uint64_t>(end) > payloadLength) {
+                    fail(path + ": " + name.UTF8String + " bytes lie outside the payload");
+                }
+                if (static_cast<uint64_t>(end - start) != elements * 2) {
+                    fail(path + ": " + name.UTF8String + " payload is not BF16 elements");
+                }
+                WeVisTensorSlice slice;
+                slice.offset = payloadBase + static_cast<uint64_t>(start);
+                slice.bytes = static_cast<uint64_t>(end - start);
+                tensors[name.UTF8String] = slice;
+            }
+        }
+        if (tensors.size() != kPinnedTensorCount) {
+            fail(path + ": archive holds " + std::to_string(tensors.size())
+                 + " tensors, the released model has " + std::to_string(kPinnedTensorCount));
+        }
+        if (static_cast<NSUInteger>(weightMappingSize) > [device maxBufferLength]) {
+            fail(path + ": " + std::to_string(weightMappingSize)
+                 + " bytes exceed this device's maximum buffer length");
+        }
+        weightBuffer = [device newBufferWithBytesNoCopy:weightBase
+                                                 length:weightMappingSize
+                                                options:MTLResourceStorageModeShared
+                                            deallocator:nil];
+        if (weightBuffer == nil) {
+            fail(path + ": the weight mapping cannot back a Metal buffer");
+        }
+    }
+
+    const WeVisTensorSlice &tensor(const std::string &name, uint64_t expectedBytes) const {
+        auto iterator = tensors.find(name);
+        if (iterator == tensors.end()) fail("missing released tensor " + name);
+        if (iterator->second.bytes != expectedBytes) {
+            fail(name + ": payload holds " + std::to_string(iterator->second.bytes) + " bytes, "
+                 + std::to_string(expectedBytes) + " expected");
+        }
+        return iterator->second;
+    }
+
+    void bindTensor(id<MTLComputeCommandEncoder> encoder, const std::string &name, NSUInteger index,
+                    uint64_t expectedBytes) const {
+        const WeVisTensorSlice &slice = tensor(name, expectedBytes);
+        if (slice.offset % 16 == 0) {
+            [encoder setBuffer:weightBuffer offset:(NSUInteger)slice.offset atIndex:index];
+            return;
+        }
+        auto iterator = stagedTensors.find(name);
+        if (iterator == stagedTensors.end()) {
+            id<MTLBuffer> copy =
+                [device newBufferWithBytes:(const void *)((const uint8_t *)weightBase + slice.offset)
+                                    length:(NSUInteger)slice.bytes
+                                   options:MTLResourceStorageModeShared];
+            if (copy == nil) fail(name + ": cannot stage an aligned copy");
+            iterator = stagedTensors.emplace(name, copy).first;
+        }
+        [encoder setBuffer:iterator->second offset:0 atIndex:index];
+    }
+
+    void openDevice(const std::string &metallibPath) {
+        device = MTLCreateSystemDefaultDevice();
+        if (device == nil) fail("no Metal device");
+        queue = [device newCommandQueue];
+        if (queue == nil) fail("no Metal command queue");
+        NSError *error = nil;
+        NSURL *url = [NSURL fileURLWithPath:@(metallibPath.c_str())];
+        id<MTLLibrary> library = [device newLibraryWithURL:url error:&error];
+        if (library == nil) {
+            fail(metallibPath + ": "
+                 + (error.localizedDescription != nil ? error.localizedDescription.UTF8String
+                                                      : "metallib cannot be loaded"));
+        }
+        pipelines.clear();
+        for (NSString *name in library.functionNames) {
+            id<MTLFunction> function = [library newFunctionWithName:name];
+            if (function == nil) continue;
+            id<MTLComputePipelineState> pipeline =
+                [device newComputePipelineStateWithFunction:function error:&error];
+            if (pipeline == nil) {
+                fail(metallibPath + ": pipeline " + name.UTF8String + ": "
+                     + error.localizedDescription.UTF8String);
+            }
+            pipelines[name.UTF8String] = pipeline;
+        }
+    }
+
+    id<MTLComputePipelineState> pipeline(const char *name) const {
+        auto iterator = pipelines.find(name);
+        if (iterator == pipelines.end()) fail(std::string("metallib is missing kernel ") + name);
+        return iterator->second;
+    }
+
+    id<MTLBuffer> allocate(size_t bytes) const {
+        if (bytes == 0) bytes = 16;
+        id<MTLBuffer> buffer = [device newBufferWithLength:bytes
+                                                   options:MTLResourceStorageModeShared];
+        if (buffer == nil) fail("Metal allocation of " + std::to_string(bytes) + " bytes failed");
+        return buffer;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Cancellation: the caller owns the flag and keeps it alive while it owns the runtime.
+    // ---------------------------------------------------------------------------------
+    const std::atomic<bool> *cancellation = nullptr;
+
+    bool cancellationRequested() const {
+        return cancellation != nullptr && cancellation->load(std::memory_order_relaxed);
+    }
+
+    void throwIfCancelled(const char *stage) const {
+        if (cancellationRequested()) fail(std::string("cancelled: ") + stage);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Command phases
+    // ---------------------------------------------------------------------------------
+    struct Phase {
+        id<MTLCommandBuffer> commandBuffer = nil;
+        id<MTLComputeCommandEncoder> encoder = nil;
+    };
+
+    Phase begin() const {
+        Phase phase;
+        phase.commandBuffer = [queue commandBuffer];
+        if (phase.commandBuffer == nil) fail("Metal command buffer creation failed");
+        phase.encoder = [phase.commandBuffer computeCommandEncoder];
+        if (phase.encoder == nil) fail("Metal compute encoder creation failed");
+        return phase;
+    }
+
+    // Commits the phase and returns its GPU milliseconds.
+    //
+    // Cancellation is checked on both sides of the commit, and no GPU work is ever abandoned:
+    // before the commit the encoded buffer is released uncommitted, so nothing is enqueued; after
+    // the commit the buffer is always waited on to completion before the failure is raised.
+    double finish(Phase &phase, const char *stage) const {
+        [phase.encoder endEncoding];
+        if (cancellationRequested()) {
+            phase.encoder = nil;
+            phase.commandBuffer = nil;
+            fail(std::string("cancelled before GPU commit: ") + stage);
+        }
+        [phase.commandBuffer commit];
+        [phase.commandBuffer waitUntilCompleted];
+        if (phase.commandBuffer.error != nil) {
+            fail(std::string("command buffer: ")
+                 + phase.commandBuffer.error.localizedDescription.UTF8String);
+        }
+        const CFTimeInterval start = phase.commandBuffer.GPUStartTime;
+        const CFTimeInterval end = phase.commandBuffer.GPUEndTime;
+        phase.encoder = nil;
+        phase.commandBuffer = nil;
+        if (cancellationRequested()) fail(std::string("cancelled after GPU completion: ") + stage);
+        return end > start ? (end - start) * 1000.0 : 0.0;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Dispatch helpers
+    // ---------------------------------------------------------------------------------
+    void launch(Phase &phase, const char *kernel, MTLSize groups, MTLSize threadsPerGroup) const {
+        [phase.encoder setComputePipelineState:pipeline(kernel)];
+        [phase.encoder dispatchThreadgroups:groups threadsPerThreadgroup:threadsPerGroup];
+    }
+
+    void launchThreads(Phase &phase, const char *kernel, MTLSize threads,
+                       MTLSize threadsPerGroup) const {
+        [phase.encoder setComputePipelineState:pipeline(kernel)];
+        [phase.encoder dispatchThreads:threads threadsPerThreadgroup:threadsPerGroup];
+    }
+
+    static void bindConstant(id<MTLComputeCommandEncoder> encoder, const void *bytes, size_t length,
+                             NSUInteger index) {
+        [encoder setBytes:bytes length:length atIndex:index];
+    }
+
+    // rows > 1: imagineer_bf16_linear (32x256 threadgroup tiles).
+    // rows == 1: wevis_bf16_gemv (four SIMD groups, one column each, inner <= 6144).
+    void linear(Phase &phase, const std::string &weight, id<MTLBuffer> input, id<MTLBuffer> output,
+                uint32_t rows, uint32_t columns, uint32_t inner) const {
+        LinearParameters parameters{rows, columns, inner, 0};
+        [phase.encoder setBuffer:input offset:0 atIndex:0];
+        bindTensor(phase.encoder, weight, 1, static_cast<uint64_t>(columns) * inner * 2);
+        [phase.encoder setBuffer:output offset:0 atIndex:2];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 3);
+        if (rows == 1 && inner <= 6144) {
+            launch(phase, "wevis_bf16_gemv", MTLSizeMake((columns + 3) / 4, 1, 1),
+                   MTLSizeMake(128, 1, 1));
+            return;
+        }
+        launch(phase, "imagineer_bf16_linear",
+               MTLSizeMake((columns + 31) / 32, (rows + 255) / 256, 1), MTLSizeMake(256, 1, 1));
+    }
+
+    void linearWithBias(Phase &phase, const std::string &weight, const std::string &bias,
+                        id<MTLBuffer> input, id<MTLBuffer> output, uint32_t rows, uint32_t columns,
+                        uint32_t inner) const {
+        linear(phase, weight, input, output, rows, columns, inner);
+        addBias(phase, bias, output, rows, columns);
+    }
+
+    void addBias(Phase &phase, const std::string &bias, id<MTLBuffer> inout, uint32_t rows,
+                 uint32_t columns) const {
+        LinearParameters parameters{rows, columns, 0, 0};
+        [phase.encoder setBuffer:inout offset:0 atIndex:0];
+        bindTensor(phase.encoder, bias, 1, static_cast<uint64_t>(columns) * 2);
+        [phase.encoder setBuffer:inout offset:0 atIndex:2];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 3);
+        launchThreads(phase, "imagineer_text_add_bias_bf16", MTLSizeMake(columns, rows, 1),
+                      MTLSizeMake(32, 8, 1));
+    }
+
+    // RMSNorm over `rows` rows of `columns`; `inputRowOffset` normalises a contiguous span that
+    // starts inside a larger activation buffer.
+    void rmsNorm(Phase &phase, const std::string &weight, id<MTLBuffer> input, uint32_t inputRowOffset,
+                 id<MTLBuffer> output, uint32_t rows, uint32_t columns, float epsilon) const {
+        LinearParameters parameters{rows, columns, 0, 0};
+        [phase.encoder setBuffer:input
+                          offset:(NSUInteger)inputRowOffset * columns * 2
+                         atIndex:0];
+        bindTensor(phase.encoder, weight, 1, static_cast<uint64_t>(columns) * 2);
+        [phase.encoder setBuffer:output offset:0 atIndex:2];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 3);
+        bindConstant(phase.encoder, &epsilon, sizeof(epsilon), 4);
+        launch(phase, "imagineer_text_rms_bf16", MTLSizeMake((rows + 7) / 8, 1, 1),
+               MTLSizeMake(256, 1, 1));
+    }
+
+    void affineLayerNorm(Phase &phase, const std::string &weight, const std::string &bias,
+                         id<MTLBuffer> input, id<MTLBuffer> output, uint32_t rows, uint32_t columns,
+                         float epsilon) const {
+        LinearParameters parameters{rows, columns, 0, 0};
+        [phase.encoder setBuffer:input offset:0 atIndex:0];
+        bindTensor(phase.encoder, weight, 1, static_cast<uint64_t>(columns) * 2);
+        bindTensor(phase.encoder, bias, 2, static_cast<uint64_t>(columns) * 2);
+        [phase.encoder setBuffer:output offset:0 atIndex:3];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 4);
+        bindConstant(phase.encoder, &epsilon, sizeof(epsilon), 5);
+        launch(phase, "imagineer_text_affine_layer_norm_bf16", MTLSizeMake((rows + 7) / 8, 1, 1),
+               MTLSizeMake(256, 1, 1));
+    }
+
+    void elementwise(Phase &phase, const char *kernel, id<MTLBuffer> input, id<MTLBuffer> output,
+                     uint32_t count) const {
+        [phase.encoder setBuffer:input offset:0 atIndex:0];
+        [phase.encoder setBuffer:output offset:0 atIndex:1];
+        bindConstant(phase.encoder, &count, sizeof(count), 2);
+        launchThreads(phase, kernel, MTLSizeMake(count, 1, 1), MTLSizeMake(256, 1, 1));
+    }
+
+    void add(Phase &phase, id<MTLBuffer> left, id<MTLBuffer> right, id<MTLBuffer> output,
+             uint32_t count) const {
+        [phase.encoder setBuffer:left offset:0 atIndex:0];
+        [phase.encoder setBuffer:right offset:0 atIndex:1];
+        [phase.encoder setBuffer:output offset:0 atIndex:2];
+        bindConstant(phase.encoder, &count, sizeof(count), 3);
+        launchThreads(phase, "imagineer_add_bf16", MTLSizeMake(count, 1, 1),
+                      MTLSizeMake(256, 1, 1));
+    }
+
+    void siluGate(Phase &phase, id<MTLBuffer> gate, id<MTLBuffer> up, id<MTLBuffer> output,
+                  uint32_t count) const {
+        [phase.encoder setBuffer:gate offset:0 atIndex:0];
+        [phase.encoder setBuffer:up offset:0 atIndex:1];
+        [phase.encoder setBuffer:output offset:0 atIndex:2];
+        bindConstant(phase.encoder, &count, sizeof(count), 3);
+        launchThreads(phase, "imagineer_text_silu_gate_bf16", MTLSizeMake(count, 1, 1),
+                      MTLSizeMake(256, 1, 1));
+    }
+
+    void geluTanh(Phase &phase, id<MTLBuffer> input, id<MTLBuffer> output, uint32_t count) const {
+        elementwise(phase, "wevis_gelu_tanh_bf16", input, output, count);
+    }
+
+    void geluErf(Phase &phase, id<MTLBuffer> input, id<MTLBuffer> output, uint32_t count) const {
+        elementwise(phase, "imagineer_vision_merger_gelu_erf_bf16", input, output, count);
+    }
+
+    void embedding(Phase &phase, id<MTLBuffer> tokens, id<MTLBuffer> output, uint32_t rows) const {
+        LinearParameters parameters{rows, static_cast<uint32_t>(kLanguageHidden),
+                                    static_cast<uint32_t>(kVocabulary), 0};
+        [phase.encoder setBuffer:tokens offset:0 atIndex:0];
+        bindTensor(phase.encoder, kNameEmbedding, 1,
+                   static_cast<uint64_t>(kVocabulary) * kLanguageHidden * 2);
+        [phase.encoder setBuffer:output offset:0 atIndex:2];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 3);
+        launchThreads(phase, "wevis_embedding_lookup_bf16",
+                      MTLSizeMake(kLanguageHidden, rows, 1), MTLSizeMake(32, 8, 1));
+    }
+
+    void scatterText(Phase &phase, const char *kernel, id<MTLBuffer> text, id<MTLBuffer> source,
+                     id<MTLBuffer> tokenIndices, uint32_t tokens, uint32_t sequenceLength) const {
+        NativeTextScatterParameters parameters{tokens, static_cast<uint32_t>(kLanguageHidden),
+                                               sequenceLength, 0};
+        [phase.encoder setBuffer:text offset:0 atIndex:0];
+        [phase.encoder setBuffer:source offset:0 atIndex:1];
+        [phase.encoder setBuffer:tokenIndices offset:0 atIndex:2];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 3);
+        launchThreads(phase, kernel, MTLSizeMake(kLanguageHidden, tokens, 1),
+                      MTLSizeMake(32, 8, 1));
+    }
+
+    // Interleaved M-RoPE: 20 (T, H, W) triples then four T-only pairs over head_dim 128.
+    void ropeMrope(Phase &phase, id<MTLBuffer> input, id<MTLBuffer> output, uint32_t rows,
+                   uint32_t heads, id<MTLBuffer> positions) const {
+        TextMropeParameters parameters{rows, heads, static_cast<uint32_t>(kLanguageHeadDimension), 0};
+        [phase.encoder setBuffer:input offset:0 atIndex:0];
+        [phase.encoder setBuffer:output offset:0 atIndex:1];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 2);
+        bindConstant(phase.encoder, &kRopeTheta, sizeof(kRopeTheta), 3);
+        [phase.encoder setBuffer:positions offset:0 atIndex:4];
+        launchThreads(phase, "imagineer_rope_mrope_interleaved_bf16",
+                      MTLSizeMake(kLanguageHeadDimension / 2, heads, rows),
+                      MTLSizeMake(32, 1, 1));
+    }
+
+    void storeKeyValue(Phase &phase, id<MTLBuffer> key, id<MTLBuffer> value,
+                       id<MTLBuffer> keyCache, id<MTLBuffer> valueCache, uint32_t rows,
+                       uint32_t startRow) const {
+        LinearParameters parameters{rows, static_cast<uint32_t>(kKeyValueWidth), startRow, 0};
+        [phase.encoder setBuffer:key offset:0 atIndex:0];
+        [phase.encoder setBuffer:value offset:0 atIndex:1];
+        [phase.encoder setBuffer:keyCache offset:0 atIndex:2];
+        [phase.encoder setBuffer:valueCache offset:0 atIndex:3];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 4);
+        launchThreads(phase, "imagineer_store_kv_bf16", MTLSizeMake(kKeyValueWidth, rows, 1),
+                      MTLSizeMake(32, 8, 1));
+    }
+
+    void causalAttention(Phase &phase, id<MTLBuffer> query, id<MTLBuffer> keyCache,
+                         id<MTLBuffer> valueCache, id<MTLBuffer> output, uint32_t queryRows,
+                         uint32_t keyCount, uint32_t queryOffset) const {
+        CausalAttentionParameters parameters{queryRows,
+                                             keyCount,
+                                             static_cast<uint32_t>(kLanguageHeads),
+                                             static_cast<uint32_t>(kKeyValueHeads),
+                                             static_cast<uint32_t>(kLanguageHeadDimension),
+                                             queryOffset,
+                                             kLanguageScoreScale,
+                                             1};
+        [phase.encoder setBuffer:query offset:0 atIndex:0];
+        [phase.encoder setBuffer:keyCache offset:0 atIndex:1];
+        [phase.encoder setBuffer:valueCache offset:0 atIndex:2];
+        [phase.encoder setBuffer:output offset:0 atIndex:3];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 4);
+        launch(phase, "imagineer_causal_gqa_attention_bf16",
+               MTLSizeMake(queryRows, kLanguageHeads, 1), MTLSizeMake(32, 1, 1));
+    }
+
+    void lmHead(Phase &phase, id<MTLBuffer> activation, id<MTLBuffer> logits, uint32_t rows,
+                uint32_t rowOffset) const {
+        LinearParameters parameters{rows, static_cast<uint32_t>(kVocabulary),
+                                    static_cast<uint32_t>(kLanguageHidden), rowOffset};
+        [phase.encoder setBuffer:activation offset:0 atIndex:0];
+        bindTensor(phase.encoder, kNameLmHead, 1,
+                   static_cast<uint64_t>(kVocabulary) * kLanguageHidden * 2);
+        [phase.encoder setBuffer:logits offset:0 atIndex:2];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 3);
+        launch(phase, "wevis_bf16_lm_head_f32", MTLSizeMake((kVocabulary + 3) / 4, rows, 1),
+               MTLSizeMake(128, 1, 1));
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Vision tower
+    // ---------------------------------------------------------------------------------
+    struct LayerScratch {
+        id<MTLBuffer> a = nil;
+        id<MTLBuffer> b = nil;
+        id<MTLBuffer> norm = nil;
+        id<MTLBuffer> query = nil;
+        id<MTLBuffer> key = nil;
+        id<MTLBuffer> value = nil;
+        id<MTLBuffer> queryNorm = nil;
+        id<MTLBuffer> keyNorm = nil;
+        id<MTLBuffer> queryRope = nil;
+        id<MTLBuffer> keyRope = nil;
+        id<MTLBuffer> attention = nil;
+        id<MTLBuffer> projected = nil;
+        id<MTLBuffer> gate = nil;
+        id<MTLBuffer> up = nil;
+        id<MTLBuffer> gated = nil;
+    };
+
+    LayerScratch allocateLayerScratch(uint32_t rows) const {
+        const size_t hidden = static_cast<size_t>(rows) * kLanguageHidden * 2;
+        const size_t keyValue = static_cast<size_t>(rows) * kKeyValueWidth * 2;
+        const size_t intermediate = static_cast<size_t>(rows) * kLanguageIntermediate * 2;
+        LayerScratch scratch;
+        scratch.a = allocate(hidden);
+        scratch.b = allocate(hidden);
+        scratch.norm = allocate(hidden);
+        scratch.query = allocate(hidden);
+        scratch.key = allocate(keyValue);
+        scratch.value = allocate(keyValue);
+        scratch.queryNorm = allocate(hidden);
+        scratch.keyNorm = allocate(keyValue);
+        scratch.queryRope = allocate(hidden);
+        scratch.keyRope = allocate(keyValue);
+        scratch.attention = allocate(hidden);
+        scratch.projected = allocate(hidden);
+        scratch.gate = allocate(intermediate);
+        scratch.up = allocate(intermediate);
+        scratch.gated = allocate(intermediate);
+        return scratch;
+    }
+
+    // Runs all 28 layers for `rows` query rows whose keys land at [start, start + rows).
+    // `deepstack` holds the three pre-merged vision features that enter the residual after
+    // layers 0, 1 and 2 at the image pad rows; it is empty for suffix and decode rows, whose
+    // sequence holds no image pads.
+    id<MTLBuffer> runLayers(Phase &phase, LayerScratch &scratch, id<MTLBuffer> hidden, uint32_t rows,
+                            uint32_t start, uint32_t keyCount, id<MTLBuffer> positions,
+                            id<MTLBuffer> imageRows, uint32_t imageTokenCount,
+                            NSArray<id<MTLBuffer>> *deepstack) const {
+        id<MTLBuffer> current = hidden;
+        id<MTLBuffer> alternate = (hidden == scratch.a) ? scratch.b : scratch.a;
+        for (int layer = 0; layer < kLanguageLayers; ++layer) {
+            const std::string root =
+                "model.language_model.layers." + std::to_string(layer) + ".";
+            rmsNorm(phase, root + "input_layernorm.weight", current, 0, scratch.norm, rows,
+                    kLanguageHidden, kRmsEpsilon);
+            linear(phase, root + "self_attn.q_proj.weight", scratch.norm, scratch.query, rows,
+                   kLanguageHidden, kLanguageHidden);
+            linear(phase, root + "self_attn.k_proj.weight", scratch.norm, scratch.key, rows,
+                   kKeyValueWidth, kLanguageHidden);
+            linear(phase, root + "self_attn.v_proj.weight", scratch.norm, scratch.value, rows,
+                   kKeyValueWidth, kLanguageHidden);
+            rmsNorm(phase, root + "self_attn.q_norm.weight", scratch.query, 0, scratch.queryNorm,
+                    rows * kLanguageHeads, kLanguageHeadDimension, kRmsEpsilon);
+            rmsNorm(phase, root + "self_attn.k_norm.weight", scratch.key, 0, scratch.keyNorm,
+                    rows * kKeyValueHeads, kLanguageHeadDimension, kRmsEpsilon);
+            ropeMrope(phase, scratch.queryNorm, scratch.queryRope, rows, kLanguageHeads, positions);
+            ropeMrope(phase, scratch.keyNorm, scratch.keyRope, rows, kKeyValueHeads, positions);
+            storeKeyValue(phase, scratch.keyRope, scratch.value, sessionKeys[layer],
+                          sessionValues[layer], rows, start);
+            causalAttention(phase, scratch.queryRope, sessionKeys[layer], sessionValues[layer],
+                            scratch.attention, rows, keyCount, start);
+            linear(phase, root + "self_attn.o_proj.weight", scratch.attention, scratch.projected,
+                   rows, kLanguageHidden, kLanguageHidden);
+            add(phase, current, scratch.projected, alternate, rows * kLanguageHidden);
+            std::swap(current, alternate);
+            rmsNorm(phase, root + "post_attention_layernorm.weight", current, 0, scratch.norm,
+                    rows, kLanguageHidden, kRmsEpsilon);
+            linear(phase, root + "mlp.gate_proj.weight", scratch.norm, scratch.gate, rows,
+                   kLanguageIntermediate, kLanguageHidden);
+            linear(phase, root + "mlp.up_proj.weight", scratch.norm, scratch.up, rows,
+                   kLanguageIntermediate, kLanguageHidden);
+            siluGate(phase, scratch.gate, scratch.up, scratch.gated, rows * kLanguageIntermediate);
+            linear(phase, root + "mlp.down_proj.weight", scratch.gated, scratch.projected, rows,
+                   kLanguageHidden, kLanguageIntermediate);
+            add(phase, current, scratch.projected, alternate, rows * kLanguageHidden);
+            std::swap(current, alternate);
+            if (deepstack != nil && layer < static_cast<int>(deepstack.count)) {
+                scatterText(phase, "imagineer_text_scatter_add_bf16", current,
+                            deepstack[static_cast<NSUInteger>(layer)], imageRows, imageTokenCount,
+                            rows);
+            }
+        }
+        return current;
+    }
+
+    struct VisionConditioning {
+        id<MTLBuffer> merged = nil;                     // [mergedTokens, 2048] BF16
+        NSMutableArray<id<MTLBuffer>> *deepstack = nil; // three [mergedTokens, 2048] BF16
+        std::vector<float> taps[4];                     // CHW FP32 pre-merge taps
+        double gpuMilliseconds = 0.0;
+    };
+
+    VisionConditioning encodeVision(const std::vector<uint16_t> &patches, int gridHeight,
+                                    int gridWidth) {
+        const uint32_t patchCount = static_cast<uint32_t>(gridHeight) * gridWidth;
+        const uint32_t mergedTokens = patchCount / (kMergeSize * kMergeSize);
+        if (patchCount == 0 || patchCount % (kMergeSize * kMergeSize) != 0) {
+            fail("vision grid is not divisible by the 2x2 merge");
+        }
+        VisionConditioning result;
+        result.deepstack = [NSMutableArray array];
+
+        TextVisionParameters visionParameters{patchCount,
+                                              1,
+                                              patchCount,
+                                              kVisionHidden,
+                                              kVisionHeads,
+                                              kVisionHeadDimension,
+                                              mergedTokens,
+                                              0};
+
+        @autoreleasepool {
+            id<MTLBuffer> patchInput =
+                [device newBufferWithBytes:patches.data()
+                                    length:(NSUInteger)(patches.size() * sizeof(uint16_t))
+                                   options:MTLResourceStorageModeShared];
+            if (patchInput == nil) fail("vision patch buffer allocation failed");
+            std::vector<uint32_t> cornerIndices;
+            std::vector<float> cornerWeights;
+            visionPositionCorners(gridHeight, gridWidth, cornerIndices, cornerWeights);
+            id<MTLBuffer> cornerIndexBuffer =
+                [device newBufferWithBytes:cornerIndices.data()
+                                    length:(NSUInteger)(cornerIndices.size() * sizeof(uint32_t))
+                                   options:MTLResourceStorageModeShared];
+            id<MTLBuffer> cornerWeightBuffer =
+                [device newBufferWithBytes:cornerWeights.data()
+                                    length:(NSUInteger)(cornerWeights.size() * sizeof(float))
+                                   options:MTLResourceStorageModeShared];
+            if (cornerIndexBuffer == nil || cornerWeightBuffer == nil) {
+                fail("vision position buffers could not be created");
+            }
+            std::vector<uint32_t> hPositions(patchCount, 0);
+            std::vector<uint32_t> wPositions(patchCount, 0);
+            const int blocksWide = gridWidth / kMergeSize;
+            for (int blockY = 0; blockY < gridHeight / kMergeSize; ++blockY) {
+                for (int blockX = 0; blockX < blocksWide; ++blockX) {
+                    for (int localY = 0; localY < kMergeSize; ++localY) {
+                        for (int localX = 0; localX < kMergeSize; ++localX) {
+                            const size_t index = ((static_cast<size_t>(blockY) * blocksWide + blockX)
+                                                  * kMergeSize + localY)
+                                    * kMergeSize
+                                + localX;
+                            hPositions[index] = static_cast<uint32_t>(blockY * kMergeSize + localY);
+                            wPositions[index] = static_cast<uint32_t>(blockX * kMergeSize + localX);
+                        }
+                    }
+                }
+            }
+            id<MTLBuffer> hBuffer =
+                [device newBufferWithBytes:hPositions.data()
+                                    length:(NSUInteger)(hPositions.size() * sizeof(uint32_t))
+                                   options:MTLResourceStorageModeShared];
+            id<MTLBuffer> wBuffer =
+                [device newBufferWithBytes:wPositions.data()
+                                    length:(NSUInteger)(wPositions.size() * sizeof(uint32_t))
+                                   options:MTLResourceStorageModeShared];
+            const uint32_t imageOffsets[2] = {0, patchCount};
+            id<MTLBuffer> offsetBuffer = [device newBufferWithBytes:imageOffsets
+                                                             length:sizeof(imageOffsets)
+                                                            options:MTLResourceStorageModeShared];
+            if (hBuffer == nil || wBuffer == nil || offsetBuffer == nil) {
+                fail("vision rotary buffers could not be created");
+            }
+
+            const size_t patchHiddenBytes = static_cast<size_t>(patchCount) * kVisionHidden * 2;
+            const size_t patchIntermediateBytes =
+                static_cast<size_t>(patchCount) * kVisionIntermediate * 2;
+            const size_t mergedBytes = static_cast<size_t>(mergedTokens) * kLanguageHidden * 2;
+            id<MTLBuffer> streamA = allocate(patchHiddenBytes);
+            id<MTLBuffer> streamB = allocate(patchHiddenBytes);
+            id<MTLBuffer> normalized = allocate(patchHiddenBytes);
+            id<MTLBuffer> qkv = allocate(patchHiddenBytes * 3);
+            id<MTLBuffer> query = allocate(patchHiddenBytes);
+            id<MTLBuffer> key = allocate(patchHiddenBytes);
+            id<MTLBuffer> value = allocate(patchHiddenBytes);
+            id<MTLBuffer> attention = allocate(patchHiddenBytes);
+            id<MTLBuffer> projected = allocate(patchHiddenBytes);
+            id<MTLBuffer> mlp = allocate(patchIntermediateBytes);
+            id<MTLBuffer> activated = allocate(patchIntermediateBytes);
+            id<MTLBuffer> mergeNorm = allocate(patchHiddenBytes); // [mergedTokens, 4096]
+            id<MTLBuffer> mergeActivated = allocate(patchHiddenBytes);
+            id<MTLBuffer> tapBuffers[4] = {nil, nil, nil, nil};
+            for (int tap = 0; tap < 4; ++tap) {
+                tapBuffers[tap] =
+                    allocate(static_cast<size_t>(kVisionHidden) * patchCount * sizeof(float));
+            }
+
+            throwIfCancelled("before vision tower");
+            Phase phase = begin();
+            linear(phase, kNamePatchWeight, patchInput, streamA, patchCount, kVisionHidden,
+                   kPatchVector);
+            addBias(phase, kNamePatchBias, streamA, patchCount, kVisionHidden);
+            {
+                [phase.encoder setBuffer:streamA offset:0 atIndex:0];
+                bindTensor(phase.encoder, kNamePositionTable, 1,
+                           static_cast<uint64_t>(kPositionTableSide) * kPositionTableSide
+                               * kVisionHidden * 2);
+                [phase.encoder setBuffer:cornerIndexBuffer offset:0 atIndex:2];
+                [phase.encoder setBuffer:cornerWeightBuffer offset:0 atIndex:3];
+                [phase.encoder setBuffer:streamA offset:0 atIndex:4];
+                bindConstant(phase.encoder, &visionParameters, sizeof(visionParameters), 5);
+                launchThreads(phase, "imagineer_text_vision_add_position_bf16",
+                              MTLSizeMake(kVisionHidden, patchCount, 1), MTLSizeMake(32, 8, 1));
+            }
+
+            id<MTLBuffer> current = streamA;
+            id<MTLBuffer> alternate = streamB;
+            const uint32_t patchHiddenCount = patchCount * kVisionHidden;
+            const uint32_t patchIntermediateCount = patchCount * kVisionIntermediate;
+            int deepstackIndex = 0;
+            for (int block = 0; block < kVisionDepth; ++block) {
+                const std::string root = "model.visual.blocks." + std::to_string(block) + ".";
+                affineLayerNorm(phase, root + "norm1.weight", root + "norm1.bias", current,
+                                normalized, patchCount, kVisionHidden, kLayerNormEpsilon);
+                linear(phase, root + "attn.qkv.weight", normalized, qkv, patchCount,
+                       3 * kVisionHidden, kVisionHidden);
+                {
+                    [phase.encoder setBuffer:qkv offset:0 atIndex:0];
+                    bindTensor(phase.encoder, root + "attn.qkv.bias", 1,
+                               static_cast<uint64_t>(3) * kVisionHidden * 2);
+                    [phase.encoder setBuffer:hBuffer offset:0 atIndex:2];
+                    [phase.encoder setBuffer:wBuffer offset:0 atIndex:3];
+                    [phase.encoder setBuffer:query offset:0 atIndex:4];
+                    [phase.encoder setBuffer:key offset:0 atIndex:5];
+                    [phase.encoder setBuffer:value offset:0 atIndex:6];
+                    bindConstant(phase.encoder, &visionParameters, sizeof(visionParameters), 7);
+                    launchThreads(phase, "imagineer_text_vision_qkv_rope_bf16",
+                                  MTLSizeMake(patchHiddenCount, 1, 1), MTLSizeMake(256, 1, 1));
+                }
+                {
+                    [phase.encoder setBuffer:query offset:0 atIndex:0];
+                    [phase.encoder setBuffer:key offset:0 atIndex:1];
+                    [phase.encoder setBuffer:value offset:0 atIndex:2];
+                    [phase.encoder setBuffer:offsetBuffer offset:0 atIndex:3];
+                    [phase.encoder setBuffer:attention offset:0 atIndex:4];
+                    bindConstant(phase.encoder, &visionParameters, sizeof(visionParameters), 5);
+                    launch(phase, "wevis_vision_attention_online_bf16",
+                           MTLSizeMake(patchCount, kVisionHeads, 1), MTLSizeMake(32, 1, 1));
+                }
+                linearWithBias(phase, root + "attn.proj.weight", root + "attn.proj.bias", attention,
+                               projected, patchCount, kVisionHidden, kVisionHidden);
+                add(phase, current, projected, alternate, patchHiddenCount);
+                std::swap(current, alternate);
+                affineLayerNorm(phase, root + "norm2.weight", root + "norm2.bias", current,
+                                normalized, patchCount, kVisionHidden, kLayerNormEpsilon);
+                linearWithBias(phase, root + "mlp.linear_fc1.weight", root + "mlp.linear_fc1.bias",
+                               normalized, mlp, patchCount, kVisionIntermediate, kVisionHidden);
+                geluTanh(phase, mlp, activated, patchIntermediateCount);
+                linearWithBias(phase, root + "mlp.linear_fc2.weight", root + "mlp.linear_fc2.bias",
+                               activated, projected, patchCount, kVisionHidden,
+                               kVisionIntermediate);
+                add(phase, current, projected, alternate, patchHiddenCount);
+                std::swap(current, alternate);
+
+                for (int tap = 0; tap < 4; ++tap) {
+                    if (kTapBlocks[tap] != block) continue;
+                    WeVisUnshuffleTapParameters tapParameters{static_cast<uint32_t>(gridHeight),
+                                                              static_cast<uint32_t>(gridWidth),
+                                                              kVisionHidden, 0};
+                    [phase.encoder setBuffer:current offset:0 atIndex:0];
+                    [phase.encoder setBuffer:tapBuffers[tap] offset:0 atIndex:1];
+                    bindConstant(phase.encoder, &tapParameters, sizeof(tapParameters), 2);
+                    launchThreads(phase, "wevis_unshuffle_premerge_tap_f32",
+                                  MTLSizeMake(kVisionHidden, patchCount, 1),
+                                  MTLSizeMake(16, 16, 1));
+                }
+                if (deepstackIndex < 3 && block == kDeepstackBlocks[deepstackIndex]) {
+                    const std::string merger =
+                        std::string(kNameDeepstackMerger) + "." + std::to_string(deepstackIndex);
+                    id<MTLBuffer> output = allocate(mergedBytes);
+                    // postShuffleNorm: LayerNorm over 4 * 1024 applied to the merged rows.
+                    affineLayerNorm(phase, merger + ".norm.weight", merger + ".norm.bias", current,
+                                    mergeNorm, mergedTokens, 4 * kVisionHidden, kLayerNormEpsilon);
+                    linearWithBias(phase, merger + ".linear_fc1.weight",
+                                   merger + ".linear_fc1.bias", mergeNorm, mergeActivated,
+                                   mergedTokens, 4 * kVisionHidden, 4 * kVisionHidden);
+                    geluErf(phase, mergeActivated, mergeActivated,
+                            mergedTokens * 4 * kVisionHidden);
+                    linearWithBias(phase, merger + ".linear_fc2.weight",
+                                   merger + ".linear_fc2.bias", mergeActivated, output, mergedTokens,
+                                   kLanguageHidden, 4 * kVisionHidden);
+                    [result.deepstack addObject:output];
+                    ++deepstackIndex;
+                }
+            }
+            if (deepstackIndex != 3) {
+                fail("vision tower did not reach all three deepstack mergers");
+            }
+            // Final merger: not post-shuffle, so the LayerNorm runs over 1024 on the patch rows
+            // and 2x2 block-local pairs are then memory-identical to [mergedTokens, 4096].
+            result.merged = allocate(mergedBytes);
+            affineLayerNorm(phase, std::string(kNameFinalMerger) + ".norm.weight",
+                            std::string(kNameFinalMerger) + ".norm.bias", current, mergeNorm,
+                            patchCount, kVisionHidden, kLayerNormEpsilon);
+            linearWithBias(phase, std::string(kNameFinalMerger) + ".linear_fc1.weight",
+                           std::string(kNameFinalMerger) + ".linear_fc1.bias", mergeNorm,
+                           mergeActivated, mergedTokens, 4 * kVisionHidden, 4 * kVisionHidden);
+            geluErf(phase, mergeActivated, mergeActivated, mergedTokens * 4 * kVisionHidden);
+            linearWithBias(phase, std::string(kNameFinalMerger) + ".linear_fc2.weight",
+                           std::string(kNameFinalMerger) + ".linear_fc2.bias", mergeActivated,
+                           result.merged, mergedTokens, kLanguageHidden, 4 * kVisionHidden);
+            result.gpuMilliseconds = finish(phase, "vision tower");
+
+            for (int tap = 0; tap < 4; ++tap) {
+                const size_t count = static_cast<size_t>(kVisionHidden) * patchCount;
+                result.taps[tap].resize(count);
+                memcpy(result.taps[tap].data(), tapBuffers[tap].contents, count * sizeof(float));
+            }
+        }
+        return result;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Session KV scratch and prefix transfer
+    // ---------------------------------------------------------------------------------
+    void prepareSession(int capacity) {
+        if (capacity < 1) capacity = 1;
+        if (sessionKeys != nil && sessionCapacity >= capacity) return;
+        sessionKeys = [NSMutableArray array];
+        sessionValues = [NSMutableArray array];
+        for (int layer = 0; layer < kLanguageLayers; ++layer) {
+            [sessionKeys addObject:allocate(static_cast<size_t>(capacity) * kKeyValueWidth * 2)];
+            [sessionValues addObject:allocate(static_cast<size_t>(capacity) * kKeyValueWidth * 2)];
+        }
+        sessionCapacity = capacity;
+    }
+
+    struct BlitPhase {
+        id<MTLCommandBuffer> commandBuffer = nil;
+        id<MTLBlitCommandEncoder> encoder = nil;
+    };
+
+    BlitPhase beginBlit() const {
+        BlitPhase phase;
+        phase.commandBuffer = [queue commandBuffer];
+        if (phase.commandBuffer == nil) fail("Metal command buffer creation failed");
+        phase.encoder = [phase.commandBuffer blitCommandEncoder];
+        if (phase.encoder == nil) fail("Metal blit encoder creation failed");
+        return phase;
+    }
+
+    void finishBlit(BlitPhase &phase) const {
+        [phase.encoder endEncoding];
+        if (cancellationRequested()) {
+            phase.encoder = nil;
+            phase.commandBuffer = nil;
+            fail("cancelled before GPU commit: prefix KV transfer");
+        }
+        [phase.commandBuffer commit];
+        [phase.commandBuffer waitUntilCompleted];
+        if (phase.commandBuffer.error != nil) {
+            fail(std::string("blit command buffer: ")
+                 + phase.commandBuffer.error.localizedDescription.UTF8String);
+        }
+        phase.encoder = nil;
+        phase.commandBuffer = nil;
+        if (cancellationRequested()) {
+            fail("cancelled after GPU completion: prefix KV transfer");
+        }
+    }
+
+    // Copies the prefix rows out of the session cache into the entry's own buffers, and back.
+    void storePrefixIntoEntry(const WeVisImageCacheEntry &entry) const {
+        const NSUInteger bytes =
+            static_cast<NSUInteger>(entry.prefixTokens) * kKeyValueWidth * 2;
+        BlitPhase phase = beginBlit();
+        for (NSUInteger layer = 0; layer < (NSUInteger)kLanguageLayers; ++layer) {
+            [phase.encoder copyFromBuffer:sessionKeys[layer]
+                             sourceOffset:0
+                                 toBuffer:entry.keys[layer]
+                        destinationOffset:0
+                                     size:bytes];
+            [phase.encoder copyFromBuffer:sessionValues[layer]
+                             sourceOffset:0
+                                 toBuffer:entry.values[layer]
+                        destinationOffset:0
+                                     size:bytes];
+        }
+        finishBlit(phase);
+    }
+
+    void loadPrefixFromEntry(const WeVisImageCacheEntry &entry) const {
+        const NSUInteger bytes =
+            static_cast<NSUInteger>(entry.prefixTokens) * kKeyValueWidth * 2;
+        BlitPhase phase = beginBlit();
+        for (NSUInteger layer = 0; layer < (NSUInteger)kLanguageLayers; ++layer) {
+            [phase.encoder copyFromBuffer:entry.keys[layer]
+                             sourceOffset:0
+                                 toBuffer:sessionKeys[layer]
+                        destinationOffset:0
+                                     size:bytes];
+            [phase.encoder copyFromBuffer:entry.values[layer]
+                             sourceOffset:0
+                                 toBuffer:sessionValues[layer]
+                        destinationOffset:0
+                                     size:bytes];
+        }
+        finishBlit(phase);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Prefix prefill: system tokens, image pads (replaced by the merged vision vectors),
+    // <|vision_end|>, writing the KV rows a later suffix reuses.
+    // ---------------------------------------------------------------------------------
+    double buildPrefix(WeVisImageCacheEntry &entry,
+                       const std::vector<int32_t> &systemAndVisionStartTokens,
+                       const VisionConditioning &vision) {
+        const int textTokens = static_cast<int>(systemAndVisionStartTokens.size());
+        const int mergedHeight = entry.gridHeight / kMergeSize;
+        const int mergedWidth = entry.gridWidth / kMergeSize;
+        const int mergedTokens = entry.mergedTokens;
+        entry.prefixTokens = textTokens + mergedTokens + 1;
+        throwIfCancelled("before prefix prefill");
+
+        id<MTLBuffer> tokenBuffer = allocate(static_cast<size_t>(entry.prefixTokens) * 4);
+        uint32_t *tokens = static_cast<uint32_t *>(tokenBuffer.contents);
+        for (int index = 0; index < textTokens; ++index) {
+            tokens[index] = static_cast<uint32_t>(systemAndVisionStartTokens[index]);
+        }
+        for (int index = 0; index < mergedTokens; ++index) {
+            tokens[textTokens + index] = static_cast<uint32_t>(kImagePadToken);
+        }
+        tokens[entry.prefixTokens - 1] = static_cast<uint32_t>(kVisionEndToken);
+
+        std::vector<uint32_t> positions;
+        prefixPositions(textTokens, mergedHeight, mergedWidth, positions,
+                        entry.prefixNextPosition);
+        id<MTLBuffer> positionBuffer =
+            [device newBufferWithBytes:positions.data()
+                                length:(NSUInteger)(positions.size() * sizeof(uint32_t))
+                               options:MTLResourceStorageModeShared];
+        if (positionBuffer == nil) fail("prefix position buffer allocation failed");
+
+        id<MTLBuffer> imageRowBuffer = allocate(static_cast<size_t>(mergedTokens) * 4);
+        uint32_t *imageRows = static_cast<uint32_t *>(imageRowBuffer.contents);
+        for (int index = 0; index < mergedTokens; ++index) {
+            imageRows[index] = static_cast<uint32_t>(textTokens + index);
+        }
+
+        LayerScratch scratch = allocateLayerScratch(static_cast<uint32_t>(entry.prefixTokens));
+        entry.keys = [NSMutableArray array];
+        entry.values = [NSMutableArray array];
+        for (int layer = 0; layer < kLanguageLayers; ++layer) {
+            [entry.keys addObject:allocate(static_cast<size_t>(entry.prefixTokens) * kKeyValueWidth
+                                           * 2)];
+            [entry.values addObject:allocate(static_cast<size_t>(entry.prefixTokens)
+                                             * kKeyValueWidth * 2)];
+        }
+        prepareSession(entry.prefixTokens + 1);
+
+        Phase phase = begin();
+        embedding(phase, tokenBuffer, scratch.a, static_cast<uint32_t>(entry.prefixTokens));
+        scatterText(phase, "imagineer_text_scatter_replace_bf16", scratch.a, vision.merged,
+                    imageRowBuffer, static_cast<uint32_t>(mergedTokens),
+                    static_cast<uint32_t>(entry.prefixTokens));
+        runLayers(phase, scratch, scratch.a, static_cast<uint32_t>(entry.prefixTokens), 0,
+                  static_cast<uint32_t>(entry.prefixTokens), positionBuffer, imageRowBuffer,
+                  static_cast<uint32_t>(mergedTokens), vision.deepstack);
+        const double gpuMilliseconds = finish(phase, "prefix prefill");
+        // Only a prefix whose command buffer completed is copied out; the caller records the
+        // token list identity after this returns, so a cancelled build leaves no usable KV.
+        storePrefixIntoEntry(entry);
+        return gpuMilliseconds;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Image acquisition: digest, decode, smart_resize, patching, vision encode, prefix
+    // ---------------------------------------------------------------------------------
+    void fillStats(ImagePrefixStats &stats, const WeVisImageCacheEntry &entry, bool visionHit,
+                   bool prefixHit, double decodeImageMilliseconds, double visionMilliseconds,
+                   double prefixMilliseconds) const {
+        stats.image_sha256 = entry.imageSha256;
+        stats.src_width = entry.sourceWidth;
+        stats.src_height = entry.sourceHeight;
+        stats.target_width = entry.targetWidth;
+        stats.target_height = entry.targetHeight;
+        stats.grid_h = entry.gridHeight;
+        stats.grid_w = entry.gridWidth;
+        stats.merged_tokens = entry.mergedTokens;
+        stats.min_pixels = entry.minPixels;
+        stats.max_pixels = entry.maxPixels;
+        stats.vision_cache_hit = visionHit;
+        stats.prefix_kv_cache_hit = prefixHit;
+        stats.decode_image_ms = decodeImageMilliseconds;
+        stats.vision_encode_ms = visionMilliseconds;
+        stats.prefix_prefill_ms = prefixMilliseconds;
+    }
+
+    // Identity of everything the cached image planes depend on. One runtime holds one immutable
+    // model, so the model digest is a constant here, but it is part of the key because the planes
+    // are only valid for those weights.
+    std::string imageIdentity(const std::string &digest, int minPixels, int maxPixels) const {
+        return modelSha256 + "|" + kPreprocessingIdentity + "|" + digest + "|"
+            + std::to_string(minPixels) + "|" + std::to_string(maxPixels);
+    }
+
+    // Exact token list the prefix KV was built from, spelled out rather than hashed so a mismatch
+    // is diagnosable.
+    static std::string prefixTokenIdentity(
+        const std::vector<int32_t> &systemAndVisionStartTokens) {
+        std::string identity = "system+vision_start:";
+        identity += std::to_string(systemAndVisionStartTokens.size());
+        for (int32_t token : systemAndVisionStartTokens) {
+            identity += ",";
+            identity += std::to_string(token);
+        }
+        return identity;
+    }
+
+    WeVisImageCacheEntry &acquireImage(const uint8_t *imageBytes, size_t imageLength, int minPixels,
+                                       int maxPixels,
+                                       const std::vector<int32_t> &systemAndVisionStartTokens,
+                                       ImagePrefixStats &stats) {
+        const Clock::time_point start = Clock::now();
+        const std::string digest = sha256Hex(imageBytes, imageLength);
+        const std::string key = imageIdentity(digest, minPixels, maxPixels);
+        const std::string prefixIdentity = prefixTokenIdentity(systemAndVisionStartTokens);
+        for (size_t index = 0; index < imageCache.size(); ++index) {
+            WeVisImageCacheEntry &cached = imageCache[index];
+            if (cached.key != key) continue;
+            if (cached.prefixIdentity == prefixIdentity) {
+                cached.stamp = ++cacheStamp;
+                fillStats(stats, cached, true, true, 0.0, 0.0, 0.0);
+                return cached;
+            }
+            // Same image, different prefix token list: the cached KV rows were built for the other
+            // list and cannot serve this request. Dropping the entry keeps one entry per image
+            // identity, which is what makes the mask-decoder lookup unambiguous.
+            imageCache.erase(imageCache.begin() + static_cast<long>(index));
+            break;
+        }
+
+        throwIfCancelled("before image prepare");
+        Rgb8Image image;
+        std::string decodeError;
+        if (!decodeImage(imageBytes, imageLength, image, decodeError)) fail(decodeError);
+        int targetHeight = 0;
+        int targetWidth = 0;
+        if (!smartResize(image.height, image.width, kMergeFactor, minPixels, maxPixels, targetHeight,
+                         targetWidth, decodeError)) {
+            fail(decodeError);
+        }
+        std::vector<uint8_t> resized(static_cast<size_t>(targetWidth) * targetHeight * 3);
+        resampleRgbBicubic(image.pixels.data(), image.width, image.height, resized.data(),
+                           targetWidth, targetHeight);
+        std::vector<uint8_t> canvas(static_cast<size_t>(kCanvas) * kCanvas * 3);
+        resampleRgbBicubic(image.pixels.data(), image.width, image.height, canvas.data(), kCanvas,
+                           kCanvas);
+        const int gridHeight = targetHeight / kPatchSize;
+        const int gridWidth = targetWidth / kPatchSize;
+        std::vector<uint16_t> patches;
+        packPatches(resized.data(), targetWidth, gridHeight, gridWidth, patches);
+        // The resamplers above write interleaved RGB8 rows. The mask decoder consumes
+        // [3 * 1024 * 1024] FP32 in channel-height-width order (wevis_decoder.mm reads channel c at
+        // image + c * 1024 * 1024), so the transpose has to happen here.
+        std::vector<float> rgbCanvas(static_cast<size_t>(3) * kCanvas * kCanvas);
+        for (int y = 0; y < kCanvas; ++y) {
+            for (int x = 0; x < kCanvas; ++x) {
+                const size_t pixel = static_cast<size_t>(y) * kCanvas + static_cast<size_t>(x);
+                for (int channel = 0; channel < 3; ++channel) {
+                    rgbCanvas[(static_cast<size_t>(channel) * kCanvas + static_cast<size_t>(y))
+                                  * kCanvas
+                              + static_cast<size_t>(x)] =
+                        static_cast<float>(canvas[pixel * 3 + static_cast<size_t>(channel)])
+                        / 255.0f;
+                }
+            }
+        }
+        const double decodeMilliseconds = millisecondsSince(start);
+
+        WeVisImageCacheEntry entry;
+        entry.key = key;
+        entry.imageSha256 = digest;
+        entry.minPixels = minPixels;
+        entry.maxPixels = maxPixels;
+        entry.sourceWidth = image.width;
+        entry.sourceHeight = image.height;
+        entry.targetWidth = targetWidth;
+        entry.targetHeight = targetHeight;
+        entry.gridHeight = gridHeight;
+        entry.gridWidth = gridWidth;
+        entry.mergedTokens = gridHeight * gridWidth / (kMergeSize * kMergeSize);
+        entry.rgbCanvas = std::move(rgbCanvas);
+
+        VisionConditioning vision = encodeVision(patches, gridHeight, gridWidth);
+        for (int tap = 0; tap < 4; ++tap) entry.taps[tap] = std::move(vision.taps[tap]);
+        const double prefixMilliseconds = buildPrefix(entry, systemAndVisionStartTokens, vision);
+        // Recorded only once the prefix command buffer completed and its rows were copied out, so a
+        // cancelled or failed build can never be reused.
+        entry.prefixIdentity = prefixIdentity;
+        entry.stamp = ++cacheStamp;
+
+        if (imageCache.size() >= kImageCacheCapacity) {
+            size_t oldest = 0;
+            for (size_t index = 1; index < imageCache.size(); ++index) {
+                if (imageCache[index].stamp < imageCache[oldest].stamp) oldest = index;
+            }
+            imageCache.erase(imageCache.begin() + static_cast<long>(oldest));
+        }
+        imageCache.push_back(std::move(entry));
+        fillStats(stats, imageCache.back(), false, false, decodeMilliseconds,
+                  vision.gpuMilliseconds, prefixMilliseconds);
+        return imageCache.back();
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Language steps
+    // ---------------------------------------------------------------------------------
+    // A prompt suffix. It carries no <OBJ> capture: a <OBJ> written by the caller is a prompt
+    // marker, not a state the mask decoder is allowed to consume.
+    struct SuffixRun {
+        id<MTLBuffer> hidden = nil;
+        uint32_t rows = 0;
+    };
+
+    // Checked before any session allocation, so an oversized request never allocates a cache it
+    // cannot use.
+    void checkAttentionCapacity(const WeVisImageCacheEntry &entry, size_t rows) const {
+        const size_t total = static_cast<size_t>(entry.prefixTokens) + rows;
+        if (total > static_cast<size_t>(kAttentionKeyCapacity)) {
+            fail("sequence of " + std::to_string(total)
+                 + " rows exceeds the 8192-key causal attention capacity");
+        }
+    }
+
+    void requireSessionCapacity(const WeVisImageCacheEntry &entry, size_t rows) const {
+        const size_t total = static_cast<size_t>(entry.prefixTokens) + rows;
+        if (total > static_cast<size_t>(sessionCapacity)) {
+            fail("sequence of " + std::to_string(total) + " rows exceeds the session KV capacity of "
+                 + std::to_string(sessionCapacity));
+        }
+    }
+
+    SuffixRun prefillSuffix(Phase &phase, LayerScratch &scratch, const WeVisImageCacheEntry &entry,
+                            const std::vector<int32_t> &tokens) const {
+        const uint32_t rows = static_cast<uint32_t>(tokens.size());
+        if (rows == 0) fail("suffix token list is empty");
+        const uint32_t start = static_cast<uint32_t>(entry.prefixTokens);
+        id<MTLBuffer> tokenBuffer = [device newBufferWithBytes:tokens.data()
+                                                        length:(NSUInteger)(tokens.size() * 4)
+                                                       options:MTLResourceStorageModeShared];
+        if (tokenBuffer == nil) fail("suffix token buffer allocation failed");
+        id<MTLBuffer> positionBuffer = allocate(static_cast<size_t>(rows) * 3 * 4);
+        uint32_t *positions = static_cast<uint32_t *>(positionBuffer.contents);
+        for (uint32_t index = 0; index < rows; ++index) {
+            const uint32_t position =
+                static_cast<uint32_t>(entry.prefixNextPosition + static_cast<int>(index));
+            positions[index * 3] = position;
+            positions[index * 3 + 1] = position;
+            positions[index * 3 + 2] = position;
+        }
+        embedding(phase, tokenBuffer, scratch.a, rows);
+        SuffixRun run;
+        run.rows = rows;
+        run.hidden = runLayers(phase, scratch, scratch.a, rows, start, start + rows, positionBuffer,
+                               nil, 0, nil);
+        return run;
+    }
+
+    struct DecodeRun {
+        id<MTLBuffer> hidden = nil;
+        std::vector<uint32_t> objectRows;
+    };
+
+    DecodeRun decodeStep(Phase &phase, LayerScratch &scratch, const WeVisImageCacheEntry &entry,
+                         int32_t token, uint32_t row, id<MTLBuffer> normalized,
+                         id<MTLBuffer> logits) const {
+        id<MTLBuffer> tokenBuffer = allocate(4);
+        *static_cast<uint32_t *>(tokenBuffer.contents) = static_cast<uint32_t>(token);
+        id<MTLBuffer> positionBuffer = allocate(12);
+        uint32_t *positions = static_cast<uint32_t *>(positionBuffer.contents);
+        const int offset = static_cast<int>(row) - entry.prefixTokens;
+        const uint32_t position = static_cast<uint32_t>(entry.prefixNextPosition + offset);
+        positions[0] = position;
+        positions[1] = position;
+        positions[2] = position;
+        embedding(phase, tokenBuffer, scratch.a, 1);
+        DecodeRun run;
+        run.hidden = runLayers(phase, scratch, scratch.a, 1, row, row + 1, positionBuffer, nil, 0,
+                               nil);
+        rmsNorm(phase, kNameLanguageNorm, run.hidden, 0, normalized, 1, kLanguageHidden,
+                kRmsEpsilon);
+        lmHead(phase, normalized, logits, 1, 0);
+        if (token == kObjToken) run.objectRows.push_back(0);
+        return run;
+    }
+
+    // `obj_states` receives one [2048] FP32 pre-final-RMSNorm row per consumed <OBJ>.
+    // `rows` are rows of a decode step, i.e. tokens this engine generated itself and has just fed
+    // back into the model. A <OBJ> in a caller-supplied prompt is a marker, not a capture point.
+    void captureObjectRows(id<MTLBuffer> hidden, const std::vector<uint32_t> &rows,
+                           std::vector<float> &objStates) const {
+        const uint16_t *source = static_cast<const uint16_t *>(hidden.contents);
+        for (uint32_t row : rows) {
+            const size_t base = objStates.size();
+            objStates.resize(base + kLanguageHidden);
+            for (int column = 0; column < kLanguageHidden; ++column) {
+                objStates[base + static_cast<size_t>(column)] =
+                    floatFromBf16(source[static_cast<size_t>(row) * kLanguageHidden
+                                         + static_cast<size_t>(column)]);
+            }
+        }
+    }
+
+    static void stripLeadingVisionEnd(const std::vector<int32_t> &tokens,
+                                       std::vector<int32_t> &out) {
+        out = tokens;
+        if (!out.empty() && out.front() == kVisionEndToken) out.erase(out.begin());
+    }
+
+    void observePrefixContext(const WeVisImageCacheEntry &entry,
+                              const std::vector<int32_t> &systemAndVisionStartTokens,
+                              SeenTokens &seen) const {
+        for (int32_t token : systemAndVisionStartTokens) seen.observe(token);
+        for (int index = 0; index < entry.mergedTokens; ++index) seen.observe(kImagePadToken);
+        seen.observe(kVisionEndToken);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Mask decoder helpers
+    // ---------------------------------------------------------------------------------
+    void runDecoder(const WeVisImageCacheEntry &entry, const float *tSeg, const float *boxes01,
+                    int numQueries, DecoderOutput &decoded) const {
+        const float *taps[4] = {entry.taps[0].data(), entry.taps[1].data(), entry.taps[2].data(),
+                                entry.taps[3].data()};
+        decoded = DecoderOutput();
+        throwIfCancelled("before mask decoder");
+        std::string decoderError;
+        if (!decoder.forward(entry.rgbCanvas.data(), taps, entry.gridHeight, entry.gridWidth, tSeg,
+                             boxes01, numQueries, false, decoded, decoderError)) {
+            fail("mask decoder: " + decoderError);
+        }
+        throwIfCancelled("after mask decoder");
+    }
+
+    // Image-derived state only: the mask decoder never reads the prefix KV, so this lookup is
+    // keyed by the image identity alone. Exactly one entry exists per key (acquireImage drops an
+    // entry whose prefix token list no longer matches), so the match is unambiguous.
+    WeVisImageCacheEntry &findCachedImage(const std::string &digest, int minPixels, int maxPixels) {
+        const std::string key = imageIdentity(digest, minPixels, maxPixels);
+        for (WeVisImageCacheEntry &cached : imageCache) {
+            if (cached.key == key) {
+                cached.stamp = ++cacheStamp;
+                return cached;
+            }
+        }
+        fail("no cached image for sha256 " + digest + " with min_pixels " + std::to_string(minPixels)
+             + " and max_pixels " + std::to_string(maxPixels));
+    }
+};
+
+// =================================================================================================
+// Public API
+// =================================================================================================
+
+wevis::WeVisNativeRuntime::WeVisNativeRuntime() : impl_(new Impl()) {}
+
+wevis::WeVisNativeRuntime::~WeVisNativeRuntime() { delete impl_; }
+
+bool wevis::WeVisNativeRuntime::load(const std::string &modelSafetensorsPath,
+                                     const std::string &metallibPath,
+                                     const std::string &decoderSafetensorsPath, bool verifyDigests,
+                                     std::string &error) {
+    @autoreleasepool {
+        try {
+            const Clock::time_point start = Clock::now();
+            impl_->loaded = false;
+            impl_->imageCache.clear();
+            impl_->sessionKeys = nil;
+            impl_->sessionValues = nil;
+            impl_->sessionCapacity = 0;
+            impl_->digestsVerified = false;
+            impl_->decoderSha256.clear();
+            impl_->openDevice(metallibPath);
+            impl_->openWeights(modelSafetensorsPath, verifyDigests);
+            std::string decoderError;
+            if (!impl_->decoder.load(decoderSafetensorsPath, decoderError)) {
+                error = "mask decoder " + decoderSafetensorsPath + ": " + decoderError;
+                impl_->closeWeights();
+                return false;
+            }
+            impl_->decoderSha256 = impl_->decoder.weights_sha256();
+            impl_->digestsVerified = verifyDigests;
+            impl_->loadMilliseconds = millisecondsSince(start);
+            impl_->loaded = true;
+            return true;
+        } catch (const std::exception &failure) {
+            error = failure.what();
+            impl_->loaded = false;
+            impl_->closeWeights();
+            return false;
+        }
+    }
+}
+
+bool wevis::WeVisNativeRuntime::is_loaded() const { return impl_ != nullptr && impl_->loaded; }
+
+std::string wevis::WeVisNativeRuntime::device_name() const {
+    if (impl_ == nullptr || impl_->device == nil) return std::string();
+    const char *name = impl_->device.name.UTF8String;
+    return name != nullptr ? std::string(name) : std::string();
+}
+
+std::string wevis::WeVisNativeRuntime::model_sha256() const {
+    return impl_ != nullptr ? impl_->modelSha256 : std::string();
+}
+
+std::string wevis::WeVisNativeRuntime::decoder_sha256() const {
+    if (impl_ == nullptr || impl_->decoderSha256.empty()) {
+        return impl_ != nullptr ? impl_->decoder.weights_sha256() : std::string();
+    }
+    return impl_->decoderSha256;
+}
+
+bool wevis::WeVisNativeRuntime::digests_verified() const {
+    return impl_ != nullptr && impl_->digestsVerified;
+}
+
+double wevis::WeVisNativeRuntime::load_ms() const {
+    return impl_ != nullptr ? impl_->loadMilliseconds : 0.0;
+}
+
+void wevis::WeVisNativeRuntime::set_cancellation_flag(const std::atomic<bool> *flag) {
+    if (impl_ != nullptr) impl_->cancellation = flag;
+}
+
+void wevis::WeVisNativeRuntime::clear_cache() {
+    if (impl_ != nullptr) impl_->imageCache.clear();
+}
+
+bool wevis::WeVisNativeRuntime::generate(
+    const uint8_t *image_bytes, size_t image_len,
+    const std::vector<int32_t> &system_and_vision_start_tokens,
+    const std::vector<int32_t> &vision_end_and_task_tokens, const GenerateOptions &opts,
+    GenerateOutput &out, std::string &error) {
+    @autoreleasepool {
+        try {
+            if (impl_ == nullptr || !impl_->loaded) fail("runtime is not loaded");
+            if (opts.max_new_tokens <= 0) fail("max_new_tokens must be positive");
+            if (!std::isfinite(opts.repetition_penalty) || opts.repetition_penalty <= 0.0f) {
+                fail("repetition_penalty must be finite and positive");
+            }
+            if (system_and_vision_start_tokens.empty()) {
+                fail("system_and_vision_start tokens are empty");
+            }
+            if (vision_end_and_task_tokens.empty()) {
+                fail("vision_end_and_task tokens are empty");
+            }
+            out = GenerateOutput();
+            const Clock::time_point totalStart = Clock::now();
+
+            std::vector<int32_t> suffixTokens;
+            Impl::stripLeadingVisionEnd(vision_end_and_task_tokens, suffixTokens);
+            if (suffixTokens.empty()) fail("vision_end_and_task tokens carry no task prompt");
+            const size_t needed = static_cast<size_t>(suffixTokens.size())
+                + static_cast<size_t>(opts.max_new_tokens);
+
+            WeVisImageCacheEntry &entry = impl_->acquireImage(
+                image_bytes, image_len, opts.min_pixels, opts.max_pixels,
+                system_and_vision_start_tokens, out.prefix);
+            impl_->checkAttentionCapacity(entry, needed);
+            impl_->prepareSession(entry.prefixTokens + static_cast<int>(needed));
+            impl_->requireSessionCapacity(entry, needed);
+            impl_->loadPrefixFromEntry(entry);
+
+            Impl::LayerScratch scratch = impl_->allocateLayerScratch(
+                static_cast<uint32_t>(std::max<size_t>(suffixTokens.size(), 1)));
+            id<MTLBuffer> normalized = impl_->allocate(static_cast<size_t>(kLanguageHidden) * 2);
+            id<MTLBuffer> logits = impl_->allocate(static_cast<size_t>(kVocabulary) * sizeof(float));
+            std::vector<float> hostLogits(static_cast<size_t>(kVocabulary), 0.0f);
+            SeenTokens seen(kVocabulary);
+            impl_->observePrefixContext(entry, system_and_vision_start_tokens, seen);
+            for (int32_t token : suffixTokens) seen.observe(token);
+
+            double suffixMilliseconds = 0.0;
+            {
+                Impl::Phase phase = impl_->begin();
+                Impl::SuffixRun run = impl_->prefillSuffix(phase, scratch, entry, suffixTokens);
+                impl_->rmsNorm(phase, kNameLanguageNorm, run.hidden, run.rows - 1, normalized, 1,
+                               kLanguageHidden, kRmsEpsilon);
+                impl_->lmHead(phase, normalized, logits, 1, 0);
+                // suffix_prefill_ms is the GPU span of this one command buffer; the host work of
+                // building it and of the sampling is not folded into it.
+                suffixMilliseconds = impl_->finish(phase, "suffix prefill");
+            }
+            // No <OBJ> capture here: every row of the prompt suffix was written by the caller, and
+            // a prompt marker is not a state the mask decoder may consume. Only the decode loop
+            // below, whose tokens this loop generated itself, captures object states.
+            out.suffix_prefill_ms = suffixMilliseconds;
+            memcpy(hostLogits.data(), logits.contents, hostLogits.size() * sizeof(float));
+
+            const uint32_t suffixRows = static_cast<uint32_t>(suffixTokens.size());
+            int produced = 0;
+            for (;;) {
+                impl_->throwIfCancelled("before decode step");
+                const int32_t token = sampleGreedy(hostLogits.data(), kVocabulary, seen,
+                                                   opts.repetition_penalty,
+                                                   opts.exempt_coord_penalty);
+                out.generated_token_ids.push_back(token);
+                seen.observe(token);
+                ++produced;
+                if (token == kImEndToken || token == kEndOfTextToken) {
+                    // The raw stream keeps the stop token as its last element; a caller that needs
+                    // the legacy stream strips it and reports the raw ids separately.
+                    out.stopped_on_eos = true;
+                    break;
+                }
+                if (produced >= opts.max_new_tokens) {
+                    out.budget_exhausted = true;
+                    break;
+                }
+                const uint32_t row =
+                    static_cast<uint32_t>(entry.prefixTokens) + suffixRows
+                    + static_cast<uint32_t>(produced - 1);
+                Impl::Phase phase = impl_->begin();
+                Impl::DecodeRun run =
+                    impl_->decodeStep(phase, scratch, entry, token, row, normalized, logits);
+                out.decode_ms += impl_->finish(phase, "decode step");
+                if (opts.capture_obj_states) {
+                    // `token` is a token this loop generated and has now consumed, so a <OBJ> here
+                    // is the model's own marker.
+                    impl_->captureObjectRows(run.hidden, run.objectRows, out.obj_states);
+                }
+                memcpy(hostLogits.data(), logits.contents, hostLogits.size() * sizeof(float));
+            }
+            out.n_obj = static_cast<int>(out.obj_states.size() / kLanguageHidden);
+            out.total_ms = millisecondsSince(totalStart);
+            return true;
+        } catch (const std::exception &failure) {
+            error = failure.what();
+            return false;
+        }
+    }
+}
+
+bool wevis::WeVisNativeRuntime::presence_one_forward(
+    const uint8_t *image_bytes, size_t image_len,
+    const std::vector<int32_t> &system_and_vision_start_tokens,
+    const std::vector<int32_t> &vision_end_and_task_tokens,
+    const std::vector<int32_t> &label_tokens, int min_pixels, int max_pixels, PresenceOutput &out,
+    std::string &error) {
+    @autoreleasepool {
+        try {
+            if (impl_ == nullptr || !impl_->loaded) fail("runtime is not loaded");
+            if (system_and_vision_start_tokens.empty()) {
+                fail("system_and_vision_start tokens are empty");
+            }
+            if (vision_end_and_task_tokens.empty()) {
+                fail("vision_end_and_task tokens are empty");
+            }
+            out = PresenceOutput();
+            const Clock::time_point totalStart = Clock::now();
+
+            std::vector<int32_t> baseTokens;
+            Impl::stripLeadingVisionEnd(vision_end_and_task_tokens, baseTokens);
+            if (baseTokens.empty()) fail("vision_end_and_task tokens carry no task prompt");
+            std::vector<int32_t> tokens = baseTokens;
+            tokens.push_back(kRefToken);
+            tokens.insert(tokens.end(), label_tokens.begin(), label_tokens.end());
+            tokens.push_back(kRefEndToken);
+            tokens.push_back(kBoxToken);
+
+            const uint32_t activationRow = static_cast<uint32_t>(baseTokens.size() - 1);
+            const uint32_t rows = static_cast<uint32_t>(label_tokens.size() + 4);
+            if (static_cast<size_t>(activationRow) + rows != tokens.size()) {
+                fail("internal presence prefix alignment");
+            }
+
+            WeVisImageCacheEntry &entry = impl_->acquireImage(
+                image_bytes, image_len, min_pixels, max_pixels, system_and_vision_start_tokens,
+                out.prefix);
+            impl_->checkAttentionCapacity(entry, tokens.size());
+            impl_->prepareSession(entry.prefixTokens + static_cast<int>(tokens.size()));
+            impl_->requireSessionCapacity(entry, tokens.size());
+            impl_->loadPrefixFromEntry(entry);
+
+            Impl::LayerScratch scratch =
+                impl_->allocateLayerScratch(static_cast<uint32_t>(tokens.size()));
+            id<MTLBuffer> normalized =
+                impl_->allocate(static_cast<size_t>(rows) * kLanguageHidden * 2);
+            id<MTLBuffer> logits =
+                impl_->allocate(static_cast<size_t>(rows) * kVocabulary * sizeof(float));
+
+            Impl::Phase phase = impl_->begin();
+            Impl::SuffixRun run = impl_->prefillSuffix(phase, scratch, entry, tokens);
+            impl_->rmsNorm(phase, kNameLanguageNorm, run.hidden, activationRow, normalized, rows,
+                           kLanguageHidden, kRmsEpsilon);
+            impl_->lmHead(phase, normalized, logits, rows, 0);
+            out.forward_ms = impl_->finish(phase, "presence prefill");
+
+            std::vector<float> host(static_cast<size_t>(rows) * kVocabulary);
+            memcpy(host.data(), logits.contents, host.size() * sizeof(float));
+
+            // Three divergences of one forced-label decomposition, each read on the row that
+            // predicts that step: row 0 either starts the answer with <ref> or with an explicit
+            // absence, row rows-2 either opens a <box>/<point> or an explicit absence, and row
+            // rows-1 inside <box> either emits a coordinate or an explicit absence. Every mass
+            // below is a share of this teacher-forced prefix, not a calibrated semantic
+            // probability: the prompt already asserted <ref>label</ref><box>, so p_present is the
+            // model's share for completing that box, not a posterior on the object being in the
+            // image, and it is only comparable with p_absent and residual_mass from this same
+            // prefix.
+            std::vector<double> probabilities;
+            softmaxRow(host.data(), kVocabulary, probabilities);
+            const double pRef = probabilities[static_cast<size_t>(kRefToken)];
+            const double pAbsentFirst = absenceMass(probabilities);
+            const double unlabelledFirst = unlabelledRowMass(probabilities, kRefToken, -1, 1, 0);
+            softmaxRow(host.data() + static_cast<size_t>(rows - 2) * kVocabulary, kVocabulary,
+                       probabilities);
+            const double pBox = probabilities[static_cast<size_t>(kBoxToken)]
+                + probabilities[static_cast<size_t>(kPointToken)];
+            const double pAbsentSecond = absenceMass(probabilities);
+            const double unlabelledSecond =
+                unlabelledRowMass(probabilities, kBoxToken, kPointToken, 1, 0);
+            softmaxRow(host.data() + static_cast<size_t>(rows - 1) * kVocabulary, kVocabulary,
+                       probabilities);
+            const double unlabelledThird =
+                unlabelledRowMass(probabilities, -1, -1, kCoordBaseToken,
+                                  kCoordBaseToken + kCoordTokenCount - 1);
+
+            out.x1_probs.assign(static_cast<size_t>(kCoordTokenCount), 0.0f);
+            double coordinateMass = 0.0;
+            double expectation = 0.0;
+            int32_t argmax = 0;
+            double argmaxProbability = -1.0;
+            for (int32_t bin = 0; bin < kCoordTokenCount; ++bin) {
+                const double probability =
+                    probabilities[static_cast<size_t>(kCoordBaseToken + bin)];
+                // Raw model probabilities, kept unnormalised so coord_mass stays measurable.
+                out.x1_probs[static_cast<size_t>(bin)] = static_cast<float>(probability);
+                coordinateMass += probability;
+                // A coordinate token <k> decodes to k / 1000 (wevisone_vl/engine.py parses
+                // tokens that way), so the expectation uses bin / 1000, not (bin + 0.5) / 1000.
+                expectation += probability * static_cast<double>(bin) / 1000.0;
+                if (probability > argmaxProbability) {
+                    argmaxProbability = probability;
+                    argmax = bin;
+                }
+            }
+            if (!std::isfinite(coordinateMass) || !(coordinateMass > 0.0)) {
+                fail("coordinate distribution carries no positive mass: "
+                     + std::to_string(coordinateMass));
+            }
+            const double pAbsentThird = absenceMass(probabilities);
+            out.p_ref = pRef;
+            out.p_box = pBox;
+            out.p_absent_first = pAbsentFirst;
+            out.p_absent_second = pAbsentSecond;
+            out.p_absent_third = pAbsentThird;
+            out.coord_mass = coordinateMass;
+            out.p_present = pRef * pBox * coordinateMass;
+            out.p_absent = pAbsentFirst + pRef * pAbsentSecond
+                + pRef * pBox * pAbsentThird;
+            // Unresolved mass in the same joint as p_present and p_absent: each divergence's
+            // unlabelled share, weighted by the probability of reaching that divergence. In exact
+            // arithmetic this equals 1 - p_present - p_absent; it is summed from the row masses
+            // themselves so no unresolved mass is dropped or renormalised into a label.
+            out.residual_mass =
+                unlabelledFirst + pRef * unlabelledSecond + pRef * pBox * unlabelledThird;
+            const auto inUnitRange = [](double value) {
+                return std::isfinite(value) && value >= 0.0
+                    && value <= 1.0 + kProbabilitySlack;
+            };
+            if (!inUnitRange(out.p_present)) {
+                fail("present mass is not a probability in [0, 1]: "
+                     + std::to_string(out.p_present));
+            }
+            if (!inUnitRange(out.p_absent)) {
+                fail("absence mass is not a probability in [0, 1]: "
+                     + std::to_string(out.p_absent));
+            }
+            if (!inUnitRange(out.residual_mass)) {
+                fail("residual mass is not a probability in [0, 1]: "
+                     + std::to_string(out.residual_mass));
+            }
+            // One decomposition, so a mismatch means a labelled alternative was dropped or counted
+            // twice above. Summing 152k non-negative doubles bounds the rounding well under 1e-9.
+            const double accounted = out.p_present + out.p_absent + out.residual_mass;
+            if (!(std::fabs(accounted - 1.0) <= 1e-9)) {
+                fail("presence shares do not sum to one: " + std::to_string(accounted));
+            }
+            out.x1_argmax = argmax;
+            // Conditional over the coordinate mass: a weak presence pass still reports where the
+            // mass sits, but an empty coordinate distribution is an error rather than a zero.
+            out.x1_expected = expectation / coordinateMass;
+            if (!std::isfinite(out.x1_expected)) {
+                fail("x1 expectation is not finite: " + std::to_string(out.x1_expected));
+            }
+            out.total_ms = millisecondsSince(totalStart);
+            return true;
+        } catch (const std::exception &failure) {
+            error = failure.what();
+            return false;
+        }
+    }
+}
+
+bool wevis::WeVisNativeRuntime::score_boxes_one_forward(
+    const uint8_t *image_bytes, size_t image_len,
+    const std::vector<int32_t> &system_and_vision_start_tokens,
+    const std::vector<int32_t> &vision_end_and_task_tokens,
+    const std::vector<int32_t> &label_tokens, const float reference_box01[4],
+    const std::vector<std::vector<float>> &candidate_boxes01, int min_pixels, int max_pixels,
+    BoxScoreOutput &out, std::string &error) {
+    // One reference-box-conditioned mask, then every candidate ranked inside that same alpha.
+    //
+    // The old shape of this call ran one VLM forward and one decoder forward per candidate and
+    // normalised each candidate against a mask conditioned on its OWN box, which scores a
+    // candidate by its agreement with itself. Here the whole candidate set is scored against a
+    // single mask that the reference box conditioned, so the numbers are comparable by
+    // construction: masses[i] is how much of the reference object falls inside candidate i.
+    //
+    // Known limits of this score, not hidden by the API: the mass is not divided by candidate
+    // area, so a larger candidate box collects more mass when both contain the object (rank
+    // candidates only among boxes of comparable extent), and it is alpha mass, not a calibrated
+    // probability of a choice.
+    @autoreleasepool {
+        try {
+            if (impl_ == nullptr || !impl_->loaded) fail("runtime is not loaded");
+            if (system_and_vision_start_tokens.empty()) {
+                fail("system_and_vision_start tokens are empty");
+            }
+            if (vision_end_and_task_tokens.empty()) {
+                fail("vision_end_and_task tokens are empty");
+            }
+            if (reference_box01 == nullptr) fail("reference_box01 is null");
+            if (candidate_boxes01.empty()) fail("candidate_boxes01 is empty");
+            out = BoxScoreOutput();
+            const Clock::time_point totalStart = Clock::now();
+
+            // The reference box conditions both the teacher-forced prompt and the decoder, so it is
+            // validated before either is built.
+            float referenceBox[4];
+            for (int index = 0; index < 4; ++index) {
+                const float value = reference_box01[index];
+                if (!std::isfinite(value) || value < 0.0f || value > 1.0f) {
+                    fail("reference_box01 must be finite and inside [0, 1]");
+                }
+                referenceBox[index] = value;
+            }
+            if (!(referenceBox[0] < referenceBox[2]) || !(referenceBox[1] < referenceBox[3])) {
+                fail("reference_box01 must satisfy x1 < x2 and y1 < y2");
+            }
+
+            std::vector<float> candidates;
+            candidates.reserve(candidate_boxes01.size() * 4);
+            for (const std::vector<float> &box : candidate_boxes01) {
+                if (box.size() != 4) fail("every candidate box needs four coordinates");
+                for (int index = 0; index < 4; ++index) {
+                    if (!std::isfinite(box[index]) || box[index] < 0.0f || box[index] > 1.0f) {
+                        fail("candidate coordinates must be finite and inside [0, 1]");
+                    }
+                }
+                if (!(box[0] < box[2]) || !(box[1] < box[3])) {
+                    fail("candidate boxes must satisfy x1 < x2 and y1 < y2");
+                }
+                for (int index = 0; index < 4; ++index) {
+                    candidates.push_back(box[static_cast<size_t>(index)]);
+                }
+            }
+
+            std::vector<int32_t> baseTokens;
+            Impl::stripLeadingVisionEnd(vision_end_and_task_tokens, baseTokens);
+            if (baseTokens.empty()) fail("vision_end_and_task tokens carry no task prompt");
+            std::vector<int32_t> tokens = baseTokens;
+            tokens.push_back(kRefToken);
+            tokens.insert(tokens.end(), label_tokens.begin(), label_tokens.end());
+            tokens.push_back(kRefEndToken);
+            tokens.push_back(kBoxToken);
+            for (int index = 0; index < 4; ++index) {
+                tokens.push_back(coordinateBin(referenceBox[index]));
+            }
+            tokens.push_back(kObjToken);
+
+            WeVisImageCacheEntry &entry = impl_->acquireImage(
+                image_bytes, image_len, min_pixels, max_pixels, system_and_vision_start_tokens,
+                out.prefix);
+            impl_->checkAttentionCapacity(entry, tokens.size());
+            impl_->prepareSession(entry.prefixTokens + static_cast<int>(tokens.size()));
+            impl_->requireSessionCapacity(entry, tokens.size());
+            impl_->loadPrefixFromEntry(entry);
+
+            Impl::LayerScratch scratch =
+                impl_->allocateLayerScratch(static_cast<uint32_t>(tokens.size()));
+            impl_->throwIfCancelled("before score prefill");
+            Impl::Phase phase = impl_->begin();
+            Impl::SuffixRun run = impl_->prefillSuffix(phase, scratch, entry, tokens);
+            out.vlm_forward_ms = impl_->finish(phase, "score prefill");
+
+            std::vector<float> tSeg(static_cast<size_t>(kLanguageHidden), 0.0f);
+            const uint16_t *hidden = static_cast<const uint16_t *>(run.hidden.contents);
+            const size_t base = static_cast<size_t>(run.rows - 1) * kLanguageHidden;
+            for (int column = 0; column < kLanguageHidden; ++column) {
+                tSeg[static_cast<size_t>(column)] =
+                    floatFromBf16(hidden[base + static_cast<size_t>(column)]);
+            }
+
+            DecoderOutput decoded;
+            impl_->runDecoder(entry, tSeg.data(), referenceBox, 1, decoded);
+            out.decoder_ms = decoded.forward_ms;
+            const int canvasWidth = decoded.width;
+            const int canvasHeight = decoded.height;
+            const int canvasArea = canvasWidth * canvasHeight;
+            if (canvasWidth <= 0 || canvasHeight <= 0
+                || decoded.mask_logits.size() < static_cast<size_t>(canvasArea)) {
+                fail("mask decoder returned a short canvas mask");
+            }
+
+            // sigmoid on the single 1024 x 1024 logit plane: the continuous alpha the decoder was
+            // trained to emit, read once and shared by every candidate.
+            const float *plane = decoded.mask_logits.data();
+            std::vector<float> alpha(static_cast<size_t>(canvasArea));
+            for (int index = 0; index < canvasArea; ++index) {
+                const double logit = static_cast<double>(plane[index]);
+                if (!std::isfinite(logit)) fail("mask logits carry a non-finite value");
+                alpha[static_cast<size_t>(index)] =
+                    static_cast<float>(1.0 / (1.0 + std::exp(-logit)));
+            }
+
+            out.masses.assign(candidate_boxes01.size(), 0.0);
+            double total = 0.0;
+            int best = 0;
+            for (size_t candidate = 0; candidate < candidate_boxes01.size(); ++candidate) {
+                impl_->throwIfCancelled("during candidate ranking");
+                const float *box = candidates.data() + candidate * 4;
+                const int x0 =
+                    std::min(canvasWidth, std::max(0, static_cast<int>(std::floor(box[0] * canvasWidth))));
+                const int y0 =
+                    std::min(canvasHeight, std::max(0, static_cast<int>(std::floor(box[1] * canvasHeight))));
+                const int x1 =
+                    std::min(canvasWidth, std::max(0, static_cast<int>(std::ceil(box[2] * canvasWidth))));
+                const int y1 =
+                    std::min(canvasHeight, std::max(0, static_cast<int>(std::ceil(box[3] * canvasHeight))));
+                if (x1 <= x0 || y1 <= y0) {
+                    fail("candidate " + std::to_string(candidate)
+                         + " has an empty pixel footprint on the decoder canvas");
+                }
+                double mass = 0.0;
+                for (int y = y0; y < y1; ++y) {
+                    const size_t row = static_cast<size_t>(y) * static_cast<size_t>(canvasWidth);
+                    for (int x = x0; x < x1; ++x) {
+                        mass += static_cast<double>(alpha[row + static_cast<size_t>(x)]);
+                    }
+                }
+                if (!std::isfinite(mass)) {
+                    fail("candidate " + std::to_string(candidate) + " mass is not finite");
+                }
+                out.masses[candidate] = mass;
+                total += mass;
+                if (candidate == 0 || mass > out.masses[static_cast<size_t>(best)]) {
+                    best = static_cast<int>(candidate);
+                }
+            }
+            if (!std::isfinite(total) || !(total > 0.0)) {
+                fail("total candidate alpha mass is not positive: it is "
+                     + std::to_string(total)
+                     + ", and a uniform fallback would invent a ranking");
+            }
+
+            out.mass_shares.assign(out.masses.size(), 0.0);
+            for (size_t candidate = 0; candidate < out.masses.size(); ++candidate) {
+                out.mass_shares[candidate] = out.masses[candidate] / total;
+            }
+            out.best_index = best;
+            out.total_ms = millisecondsSince(totalStart);
+            return true;
+        } catch (const std::exception &failure) {
+            error = failure.what();
+            return false;
+        }
+    }
+}
+
+bool wevis::WeVisNativeRuntime::matte_one_forward(
+    const uint8_t *image_bytes, size_t image_len,
+    const std::vector<int32_t> &system_and_vision_start_tokens,
+    const std::vector<int32_t> &vision_end_and_task_tokens,
+    const std::vector<int32_t> &label_tokens, const float box01[4], int min_pixels, int max_pixels,
+    MatteOneForwardOutput &out, std::string &error) {
+    @autoreleasepool {
+        try {
+            if (impl_ == nullptr || !impl_->loaded) fail("runtime is not loaded");
+            if (box01 == nullptr) fail("box01 is null");
+            if (system_and_vision_start_tokens.empty()) {
+                fail("system_and_vision_start tokens are empty");
+            }
+            if (vision_end_and_task_tokens.empty()) {
+                fail("vision_end_and_task tokens are empty");
+            }
+            out = MatteOneForwardOutput();
+            const Clock::time_point totalStart = Clock::now();
+
+            // The box is validated before it is turned into coordinate tokens, so a rejected box
+            // never leaves a half-built prompt behind.
+            float box[4];
+            for (int index = 0; index < 4; ++index) {
+                const float value = box01[index];
+                if (!std::isfinite(value) || value < 0.0f || value > 1.0f) {
+                    fail("box01 must be finite and inside [0, 1]");
+                }
+                box[index] = value;
+            }
+            if (!(box[0] < box[2]) || !(box[1] < box[3])) {
+                fail("box01 must satisfy x1 < x2 and y1 < y2");
+            }
+
+            std::vector<int32_t> baseTokens;
+            Impl::stripLeadingVisionEnd(vision_end_and_task_tokens, baseTokens);
+            if (baseTokens.empty()) fail("vision_end_and_task tokens carry no task prompt");
+            std::vector<int32_t> tokens = baseTokens;
+            tokens.push_back(kRefToken);
+            tokens.insert(tokens.end(), label_tokens.begin(), label_tokens.end());
+            tokens.push_back(kRefEndToken);
+            tokens.push_back(kBoxToken);
+            for (int index = 0; index < 4; ++index) {
+                tokens.push_back(coordinateBin(box[index]));
+            }
+            tokens.push_back(kObjToken);
+
+            WeVisImageCacheEntry &entry = impl_->acquireImage(
+                image_bytes, image_len, min_pixels, max_pixels, system_and_vision_start_tokens,
+                out.prefix);
+            impl_->checkAttentionCapacity(entry, tokens.size());
+            impl_->prepareSession(entry.prefixTokens + static_cast<int>(tokens.size()));
+            impl_->requireSessionCapacity(entry, tokens.size());
+            impl_->loadPrefixFromEntry(entry);
+
+            Impl::LayerScratch scratch =
+                impl_->allocateLayerScratch(static_cast<uint32_t>(tokens.size()));
+            Impl::Phase phase = impl_->begin();
+            Impl::SuffixRun run = impl_->prefillSuffix(phase, scratch, entry, tokens);
+            out.vlm_forward_ms = impl_->finish(phase, "matte prefill");
+
+            out.t_seg.assign(static_cast<size_t>(kLanguageHidden), 0.0f);
+            const uint16_t *hidden = static_cast<const uint16_t *>(run.hidden.contents);
+            const size_t base = static_cast<size_t>(run.rows - 1) * kLanguageHidden;
+            for (int column = 0; column < kLanguageHidden; ++column) {
+                out.t_seg[static_cast<size_t>(column)] =
+                    floatFromBf16(hidden[base + static_cast<size_t>(column)]);
+            }
+            impl_->runDecoder(entry, out.t_seg.data(), box, 1, out.decoder_out);
+            out.decoder_ms = out.decoder_out.forward_ms;
+            if (out.decoder_out.mask_logits.size()
+                < static_cast<size_t>(out.decoder_out.height) * out.decoder_out.width) {
+                fail("mask decoder returned a short canvas mask");
+            }
+            alphaFromMaskLogits(out.decoder_out.mask_logits.data(), out.decoder_out.width,
+                                out.decoder_out.height, entry.sourceWidth, entry.sourceHeight,
+                                out.alpha_u8);
+            out.total_ms = millisecondsSince(totalStart);
+            return true;
+        } catch (const std::exception &failure) {
+            error = failure.what();
+            return false;
+        }
+    }
+}
+
+bool wevis::WeVisNativeRuntime::decode_masks_for_cached_image(
+    const std::string &image_sha256, int min_pixels, int max_pixels, int src_width, int src_height,
+    const float *t_seg, const float *boxes01, int num_queries, DecoderOutput &decoder_out,
+    std::vector<std::vector<uint8_t>> &alphas_u8, std::string &error) {
+    @autoreleasepool {
+        try {
+            if (impl_ == nullptr || !impl_->loaded) fail("runtime is not loaded");
+            if (num_queries < 1) fail("num_queries must be positive");
+            if (t_seg == nullptr || boxes01 == nullptr) fail("t_seg and boxes01 must not be null");
+            WeVisImageCacheEntry &entry =
+                impl_->findCachedImage(image_sha256, min_pixels, max_pixels);
+            if (src_width != entry.sourceWidth || src_height != entry.sourceHeight) {
+                fail("cached image is " + std::to_string(entry.sourceWidth) + "x"
+                     + std::to_string(entry.sourceHeight) + ", the request says "
+                     + std::to_string(src_width) + "x" + std::to_string(src_height));
+            }
+            impl_->runDecoder(entry, t_seg, boxes01, num_queries, decoder_out);
+            const size_t canvas =
+                static_cast<size_t>(decoder_out.height) * static_cast<size_t>(decoder_out.width);
+            if (decoder_out.mask_logits.size() < canvas * static_cast<size_t>(num_queries)) {
+                fail("mask decoder returned " + std::to_string(decoder_out.mask_logits.size())
+                     + " canvas values for " + std::to_string(num_queries) + " queries");
+            }
+            alphas_u8.assign(static_cast<size_t>(num_queries), std::vector<uint8_t>());
+            for (int query = 0; query < num_queries; ++query) {
+                alphaFromMaskLogits(decoder_out.mask_logits.data() + canvas * query,
+                                    decoder_out.width, decoder_out.height, src_width, src_height,
+                                    alphas_u8[static_cast<size_t>(query)]);
+            }
+            return true;
+        } catch (const std::exception &failure) {
+            error = failure.what();
+            return false;
+        }
+    }
+}
