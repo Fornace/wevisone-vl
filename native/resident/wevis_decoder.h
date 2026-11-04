@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -29,7 +30,16 @@ public:
     WeVisMaskDecoder & operator=(const WeVisMaskDecoder &) = delete;
 
     // Load 296 FP32 tensors (9,511,460 parameters) from mask_decoder.safetensors via mmap.
-    bool load(const std::string & safetensors_path, std::string & error);
+    //
+    // `cancellation`, when non-null, is the bound session's load flag: it is polled at the load
+    // boundaries and inside the safetensors digest loop. A requested flag unmaps the decoder
+    // artifact and returns false with an error that begins with "cancelled"; no digest or tensor
+    // table is ever published for a load that was abandoned.
+    bool load(
+        const std::string & safetensors_path,
+        const std::atomic<bool> * cancellation,
+        std::string & error
+    );
 
     bool is_loaded() const { return mapped_base_ != nullptr; }
     const std::string & weights_sha256() const { return weights_sha256_; }

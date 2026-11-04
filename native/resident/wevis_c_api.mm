@@ -337,6 +337,7 @@ bool wevis_session_open(
     const char * metallib_path,
     const char * decoder_safetensors_path,
     bool verify_digests,
+    const wevis_cancel_token * cancel_token,
     wevis_session ** out_session,
     char * error_buf,
     size_t error_cap
@@ -358,9 +359,18 @@ bool wevis_session_open(
         copy_error("decoder_safetensors_path is null or empty", error_buf, error_cap);
         return false;
     }
+    if (cancel_token != nullptr && !cancel_token->flag) {
+        copy_error("cancel_token carries no cancellation flag", error_buf, error_cap);
+        return false;
+    }
     return guarded([&]() -> bool {
         std::unique_ptr<wevis_session> session(new wevis_session());
         std::string error;
+        // Bind before the load: the 4.88 GB model mapping and digest plus the decoder load and
+        // digest run inside this call, and this is the only handle another thread can reach
+        // while they do. The session holds the shared flag, so it stays alive for the whole
+        // load even if the caller destroys the token meanwhile.
+        if (cancel_token != nullptr) session->bind_cancel_flag(cancel_token->flag);
         if (!session->runtime.load(model_safetensors_path, metallib_path,
                                    decoder_safetensors_path, verify_digests, error)) {
             copy_error(error, error_buf, error_cap);

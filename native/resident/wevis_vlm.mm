@@ -265,11 +265,21 @@ inline uint8_t clip8(double value) {
     return static_cast<uint8_t>(rounded);
 }
 
-std::string sha256Hex(const void *bytes, size_t size) {
+// SHA-256 over `size` bytes. `cancellation`, when non-null, is the model-load flag: it is polled
+// per chunk so the 4.88 GB weights digest can be abandoned. Callers hashing request data pass
+// null and keep the previous behaviour.
+std::string sha256Hex(const void *bytes, size_t size, const std::atomic<bool> *cancellation) {
     CC_SHA256_CTX context;
     CC_SHA256_Init(&context);
     const uint8_t *cursor = static_cast<const uint8_t *>(bytes);
-    while (size > 0) {
+    for (;;) {
+        // Polled at every chunk boundary, including before the digest is finalised: a requested
+        // flag aborts the hash as a hard failure, so no digest is ever published for bytes the
+        // load did not read.
+        if (cancellation != nullptr && cancellation->load(std::memory_order_relaxed)) {
+            fail("cancelled: model weights sha256");
+        }
+        if (size == 0) break;
         const CC_LONG chunk = static_cast<CC_LONG>(std::min<size_t>(size, size_t(1) << 24));
         CC_SHA256_Update(&context, cursor, chunk);
         cursor += chunk;
@@ -953,6 +963,7 @@ struct wevis::WeVisNativeRuntime::Impl {
 
     void openWeights(const std::string &path, bool verifyDigest) {
         closeWeights();
+        throwIfCancelled("model weights open");
         weightFd = ::open(path.c_str(), O_RDONLY);
         if (weightFd < 0) fail(path + ": " + strerror(errno));
         struct stat status;
@@ -962,13 +973,14 @@ struct wevis::WeVisNativeRuntime::Impl {
         const size_t pageSize = static_cast<size_t>(getpagesize());
         weightMappingSize = ceilDiv(static_cast<int64_t>(weightSize), static_cast<int64_t>(pageSize))
             * pageSize;
+        throwIfCancelled("model weights mapping");
         weightBase = mmap(nullptr, weightMappingSize, PROT_READ, MAP_PRIVATE, weightFd, 0);
         if (weightBase == MAP_FAILED) {
             weightBase = nullptr;
             weightMappingSize = 0;
             fail(path + ": mmap failed: " + strerror(errno));
         }
-        modelSha256 = sha256Hex(weightBase, weightSize);
+        modelSha256 = sha256Hex(weightBase, weightSize, cancellation);
         if (verifyDigest && modelSha256 != kPinnedModelSha256) {
             fail(path + ": sha256 " + modelSha256 + " != required " + kPinnedModelSha256);
         }
@@ -1902,7 +1914,7 @@ struct wevis::WeVisNativeRuntime::Impl {
                                        const std::vector<int32_t> &systemAndVisionStartTokens,
                                        ImagePrefixStats &stats) {
         const Clock::time_point start = Clock::now();
-        const std::string digest = sha256Hex(imageBytes, imageLength);
+        const std::string digest = sha256Hex(imageBytes, imageLength, nullptr);
         const std::string key = imageIdentity(digest, minPixels, maxPixels);
         const std::string prefixIdentity = prefixTokenIdentity(systemAndVisionStartTokens);
         for (size_t index = 0; index < imageCache.size(); ++index) {
@@ -2167,14 +2179,26 @@ bool wevis::WeVisNativeRuntime::load(const std::string &modelSafetensorsPath,
             impl_->sessionCapacity = 0;
             impl_->digestsVerified = false;
             impl_->decoderSha256.clear();
+            // A cold load can run for minutes; each boundary below is a point where the caller's
+            // cancellation flag stops it before the next expensive phase starts.
+            impl_->throwIfCancelled("session load start");
             impl_->openDevice(metallibPath);
+            impl_->throwIfCancelled("model weights");
             impl_->openWeights(modelSafetensorsPath, verifyDigests);
+            impl_->throwIfCancelled("mask decoder");
             std::string decoderError;
-            if (!impl_->decoder.load(decoderSafetensorsPath, decoderError)) {
-                error = "mask decoder " + decoderSafetensorsPath + ": " + decoderError;
+            if (!impl_->decoder.load(decoderSafetensorsPath, impl_->cancellation, decoderError)) {
+                // A cancelled decoder load keeps its own wording instead of being decorated with
+                // a path that suggests a decoder defect; a real decoder failure is reported as is.
+                if (decoderError.rfind("cancelled", 0) == 0) {
+                    error = decoderError;
+                } else {
+                    error = "mask decoder " + decoderSafetensorsPath + ": " + decoderError;
+                }
                 impl_->closeWeights();
                 return false;
             }
+            impl_->throwIfCancelled("session ready");
             impl_->decoderSha256 = impl_->decoder.weights_sha256();
             impl_->digestsVerified = verifyDigests;
             impl_->loadMilliseconds = millisecondsSince(start);

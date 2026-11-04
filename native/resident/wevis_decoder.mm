@@ -232,14 +232,21 @@ struct JsonReader {
     }
 };
 
-std::string sha256_hex(const void * data, size_t len) {
+// SHA-256 over `len` bytes. `cancellation`, when non-null, is polled at every chunk boundary
+// including before the digest is finalised: a requested flag throws instead of returning a digest
+// for bytes the load did not read.
+std::string sha256_hex(const void * data, size_t len, const std::atomic<bool> * cancellation) {
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     const unsigned char * p = static_cast<const unsigned char *>(data);
     size_t left = len;
-    while (left > 0) {
-        const CC_LONG chunk = static_cast<CC_LONG>(left > (1u << 30) ? (1u << 30) : left);
+    for (;;) {
+        if (cancellation != nullptr && cancellation->load(std::memory_order_relaxed)) {
+            throw std::runtime_error("cancelled: decoder safetensors sha256");
+        }
+        if (left == 0) break;
+        const CC_LONG chunk = static_cast<CC_LONG>(left > (1u << 24) ? (1u << 24) : left);
         CC_SHA256_Update(&ctx, p, chunk);
         p += chunk;
         left -= chunk;
@@ -1483,7 +1490,9 @@ WeVisMaskDecoder::~WeVisMaskDecoder() {
     mapped_size_ = 0;
 }
 
-bool WeVisMaskDecoder::load(const std::string & safetensors_path, std::string & error) {
+bool WeVisMaskDecoder::load(const std::string & safetensors_path,
+                            const std::atomic<bool> * cancellation,
+                            std::string & error) {
     error.clear();
     delete static_cast<DecoderImpl *>(table_);
     table_ = nullptr;
@@ -1495,6 +1504,13 @@ bool WeVisMaskDecoder::load(const std::string & safetensors_path, std::string & 
     num_parameters_ = 0;
     num_tensors_ = 0;
     weights_sha256_.clear();
+
+    // A cold open maps and hashes the model before this runs; the caller's flag stops the
+    // decoder phase here instead of after the artifact is fully read.
+    if (cancellation != nullptr && cancellation->load(std::memory_order_relaxed)) {
+        error = "cancelled: decoder load";
+        return false;
+    }
 
     const int fd = ::open(safetensors_path.c_str(), O_RDONLY);
     if (fd < 0) {
@@ -1512,6 +1528,11 @@ bool WeVisMaskDecoder::load(const std::string & safetensors_path, std::string & 
     ::close(fd);
     if (base == MAP_FAILED) {
         error = "wevis_decoder: mmap failed for " + safetensors_path;
+        return false;
+    }
+    if (cancellation != nullptr && cancellation->load(std::memory_order_relaxed)) {
+        munmap(base, size);
+        error = "cancelled: decoder mapping";
         return false;
     }
 
@@ -1615,10 +1636,13 @@ bool WeVisMaskDecoder::load(const std::string & safetensors_path, std::string & 
             throw std::runtime_error("wevis_decoder: expected 9511460 parameters, found " +
                                      std::to_string(params));
         }
-        const std::string digest = sha256_hex(base, size);
+        const std::string digest = sha256_hex(base, size, cancellation);
         if (digest != kExpectedSha256) {
             throw std::runtime_error("wevis_decoder: safetensors sha256 " + digest +
                                      " does not match the released artifact " + kExpectedSha256);
+        }
+        if (cancellation != nullptr && cancellation->load(std::memory_order_relaxed)) {
+            throw std::runtime_error("cancelled: decoder load");
         }
         num_parameters_ = params;
         num_tensors_ = impl.table.entries.size();

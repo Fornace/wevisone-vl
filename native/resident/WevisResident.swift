@@ -19,8 +19,9 @@ final class WevisResident: @unchecked Sendable {
         session = nil; snapshot = nil; tokenizer = nil; prefixTokens = []
     }
 
-    private func load() throws -> (OpaquePointer, TextBPETokenizer, WevisReference.Loaded) {
+    private func load(cancellation: OpaquePointer) throws -> (OpaquePointer, TextBPETokenizer, WevisReference.Loaded) {
         if let session, let tokenizer, let snapshot { return (session, tokenizer, snapshot) }
+        guard !wevis_cancel_is_requested(cancellation) else { throw WevisError("cancelled", "Client disconnected before model load") }
         let snap = try WevisReference.load(referenceURL)
         guard let decoderURL = snap.decoderURL else { throw WevisError("reference", "Native runtime needs its bound decoder archive") }
         let tokJSON = try JSONSerialization.jsonObject(with: snap.tokenizerData) as? [String: Any]
@@ -49,17 +50,27 @@ final class WevisResident: @unchecked Sendable {
         }
         let prefix = "<|im_start|>system\n\(snap.generation.system_prompt)<|im_end|>\n<|im_start|>user\n<|vision_start|>"
         let ids = try tok.encode(prefix).map(Int32.init)
+        guard !wevis_cancel_is_requested(cancellation) else { throw WevisError("cancelled", "Client disconnected while reading model inputs") }
         var opened: OpaquePointer?
         var error = [CChar](repeating: 0, count: 2048)
+        fputs("WEVIS_LOAD_MODEL_BEGIN\n", stderr)
         let ok = wevis_session_open(snap.weightsURL.path, snap.metallibURL.path,
-                                    decoderURL.path, true, &opened, &error, error.count)
-        guard ok, let opened else { throw WevisError("runtime", wevisErrorText(error)) }
+                                    decoderURL.path, true, cancellation, &opened, &error, error.count)
+        guard ok, let opened else {
+            let cancelled = wevis_cancel_is_requested(cancellation)
+            if cancelled { fputs("WEVIS_LOAD_CANCELLED\n", stderr) }
+            throw WevisError(cancelled ? "cancelled" : "runtime", wevisErrorText(error))
+        }
         let actualModel = String(cString: wevis_session_model_sha256(opened))
         let actualDecoder = String(cString: wevis_session_decoder_sha256(opened))
         guard actualModel == snap.reference.weights.sha256,
               snap.reference.decoder == nil || actualDecoder == snap.reference.decoder?.sha256 else {
             wevis_session_close(opened)
             throw WevisError("identity", "Mapped weights differ from the bound reference")
+        }
+        guard !wevis_cancel_is_requested(cancellation) else {
+            wevis_session_close(opened)
+            throw WevisError("cancelled", "Client disconnected after model load")
         }
         session = opened; snapshot = snap; tokenizer = tok; prefixTokens = ids
         return (opened, tok, snap)
@@ -128,9 +139,13 @@ final class WevisResident: @unchecked Sendable {
         }
         let promptTask = (request["primitive"] as? String).map { $0 == "presence" ? "referring" : "matting" } ?? task
         let prompt = try wevisPrompt(task: promptTask, select: select, boxes: referenceBoxes, width: width, height: height)
-        let (sess, tok, snap) = try load()
-        wevis_session_set_cancel(sess, cancellation)
-        defer { wevis_session_set_cancel(sess, nil) }
+        let (sess, tok, snap) = try load(cancellation: cancellation)
+        guard wevis_session_set_cancel(sess, cancellation) else {
+            throw WevisError("runtime", "Cannot bind cancellation to native session")
+        }
+        defer {
+            if !wevis_session_set_cancel(sess, nil) { fputs("Cannot clear native cancellation binding\n", stderr) }
+        }
         guard !wevis_cancel_is_requested(cancellation) else { throw WevisError("cancelled", "Client disconnected during load") }
         let gen = snap.generation
         let maxPixels = try request["max_pixels"].map { try wevisInteger($0, name: "max_pixels") } ?? gen.max_pixels

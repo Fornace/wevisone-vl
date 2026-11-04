@@ -42,7 +42,8 @@ typedef struct wevis_session wevis_session;
 // - A flag is never cleared implicitly: a requested token stays requested. Use one
 //   token per cancellable operation, or unbind it, to start a fresh operation.
 // - Binding is serial with respect to the session: call
-//   `wevis_session_set_cancel` only while no operation runs on that session.
+//   `wevis_session_set_cancel` only while no operation runs on that session. The token passed
+//   to `wevis_session_open` is that session's binding for the load that call performs.
 // - The session keeps the flag alive while it is bound, so destroying a bound
 //   token does not leave the runtime with a dangling pointer; the binding itself
 //   remains installed until it is replaced, cleared, or the session is closed.
@@ -136,11 +137,21 @@ bool wevis_session_set_cancel(
 );
 
 // Open a session. Every path must be non-null and non-empty.
+//
+// `cancel_token` may be null. When it is not, its flag is bound to the new session before the
+// model is mapped and hashed and before the decoder is mapped and hashed, so another thread can
+// abandon a cold load instead of waiting for both digests to finish. The flag is polled at the
+// load boundaries and inside both digest loops; a requested flag releases whatever that load
+// mapped and fails the call with an error that begins with "cancelled", never with a digest for
+// bytes the load did not read. The session keeps the token's flag alive, so destroying the token
+// while the load runs leaves no dangling pointer, and the binding stays installed after a
+// successful open until `wevis_session_set_cancel` replaces or clears it.
 bool wevis_session_open(
     const char * model_safetensors_path,
     const char * metallib_path,
     const char * decoder_safetensors_path,
     bool verify_digests,
+    const wevis_cancel_token * cancel_token,
     wevis_session ** out_session,
     char * error_buf,
     size_t error_cap
