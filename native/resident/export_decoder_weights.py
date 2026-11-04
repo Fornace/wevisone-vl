@@ -15,7 +15,6 @@ import torch
 EXPECTED_SOURCE_SHA256 = "5d42d641f5c493e1d3f48869d36f9d74ac2ba2fbd5146db8de513f19084a469f"
 EXPECTED_TENSORS = 296
 EXPECTED_PARAMS = 9511460
-DEFAULT_SOURCE = Path.home() / "Models" / "wevisone-vl-2b" / "mask_decoder.pt"
 
 
 def sha256_file(path: Path) -> str:
@@ -40,6 +39,10 @@ def export_safetensors(source: Path, target: Path) -> dict:
     if total_params != EXPECTED_PARAMS:
         raise ValueError(f"expected {EXPECTED_PARAMS} params, got {total_params}")
 
+    if payload.get("seg_token_id") != 152678 or payload.get("spatial_merge_size") != 2:
+        raise ValueError("released decoder token or spatial merge identity differs")
+    if any(t.dtype != torch.float32 for t in state.values()):
+        raise ValueError("released decoder tensors must already be FP32")
     keys = sorted(state.keys())
     header: dict = {
         "__metadata__": {
@@ -55,7 +58,7 @@ def export_safetensors(source: Path, target: Path) -> dict:
     blobs = []
     offset = 0
     for key in keys:
-        t = state[key].detach().to(device="cpu", dtype=torch.float32).contiguous()
+        t = state[key].detach().cpu().contiguous()
         raw = t.numpy().tobytes()
         header[key] = {
             "dtype": "F32",
@@ -70,7 +73,7 @@ def export_safetensors(source: Path, target: Path) -> dict:
     header_bytes += b" " * pad
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("wb") as f:
+    with target.open("xb") as f:
         f.write(struct.pack("<Q", len(header_bytes)))
         f.write(header_bytes)
         for raw in blobs:
@@ -102,7 +105,7 @@ def export_safetensors(source: Path, target: Path) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
+    ap.add_argument("--source", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
     receipt = export_safetensors(args.source.expanduser(), args.out.expanduser())

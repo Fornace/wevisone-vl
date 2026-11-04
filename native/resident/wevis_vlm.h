@@ -54,6 +54,9 @@ struct GenerateOutput {
     double total_ms = 0.0;
 };
 
+// The three masses decompose this teacher-forced label prefix and sum to one.
+// They include every single-token none/null spelling bound to the pinned tokenizer.
+// They are not calibrated semantic confidences; multi-token absence forms stay unresolved.
 struct PresenceOutput {
     ImagePrefixStats prefix;
     double p_present = 0.0;
@@ -91,7 +94,7 @@ struct BoxScoreOutput {
     std::vector<double> mass_shares;
     int best_index = 0;
     double vlm_forward_ms = 0.0; // the single suffix prefill command buffer, GPU time
-    double decoder_ms = 0.0;     // the single FP32 mask-decoder forward, GPU time
+    double decoder_ms = 0.0;     // the single FP32 Accelerate CPU decoder, wall time
     double total_ms = 0.0;       // wall clock for the call, host work included
 };
 
