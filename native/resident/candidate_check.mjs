@@ -34,7 +34,9 @@ function waitForLog(pattern, timeoutMS) {
     };
     const check = () => { const text = fs.readFileSync(logPath, 'utf8'); if (pattern.test(text)) finish(null, text); };
     const onExit = () => finish(Error(`Service exited before ${pattern}: ${JSON.stringify(exitState)}`));
-    watch = fs.watch(output, check);
+    // The existing service log is appended in place; watch that vnode rather
+    // than its directory so macOS reports the operation boundary reliably.
+    watch = fs.watch(logPath, check);
     timer = setTimeout(() => finish(Error(`Timed out waiting for ${pattern}`)), timeoutMS);
     child.once('exit', onExit); check();
   });

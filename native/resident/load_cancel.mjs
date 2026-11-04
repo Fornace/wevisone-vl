@@ -26,14 +26,16 @@ let childExit, timer, watch;
 const exited = new Promise(resolve => child.once('exit', (code, signal) => { childExit = { code, signal }; resolve(childExit); }));
 let watchFailure;
 const waitForFile = (filename, pattern, milliseconds) => new Promise((resolve, reject) => {
+  // Darwin vnode notifications for appends are attached to the file itself, not
+  // necessarily the containing directory. The log already exists before spawn.
   const check = () => {
     if (fs.existsSync(filename)) {
       const match = fs.readFileSync(filename, 'utf8').match(pattern);
       if (match) { clearTimeout(timer); watch.close(); child.off('exit', watchFailure); resolve(match); }
     }
   };
-  watch = fs.watch(path.dirname(filename), check);
-  timer = setTimeout(() => { watch.close(); reject(Error('Timed out waiting for ' + pattern)); }, milliseconds);
+  watch = fs.watch(filename, check);
+  timer = setTimeout(() => { watch.close(); child.off('exit', watchFailure); reject(Error('Timed out waiting for ' + pattern)); }, milliseconds);
   watchFailure = () => { clearTimeout(timer); watch.close(); reject(Error('Service exited early: ' + JSON.stringify(childExit))); };
   child.once('exit', watchFailure);
   check();
