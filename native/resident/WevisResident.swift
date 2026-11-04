@@ -98,10 +98,20 @@ final class WevisResident: @unchecked Sendable {
          "vision_cache_hit": p.vision_cache_hit, "prefix_kv_cache_hit": p.prefix_kv_cache_hit]
     }
 
-    // This method runs on the server's serial work queue, with one cancellation flag owned
-    // by the accepted socket operation. GPU completions are joined before it returns.
-    func execute(_ request: [String: Any], cancellation: OpaquePointer) throws -> [String: Any] {
-        let start = ContinuousClock.now
+    struct Prepared {
+        let data: Data
+        let width: Int
+        let height: Int
+        let imageSHA: String
+        let task: String
+        let select: String
+        let referenceBoxes: [[Double]]
+        let prompt: String
+    }
+
+    // Parse and validate the actual request on the service's serial queue before
+    // waiting for Metal. Keep these exact source bytes for the subsequent execution.
+    func prepare(_ request: [String: Any], cancellation: OpaquePointer) throws -> Prepared {
         guard !wevis_cancel_is_requested(cancellation) else { throw WevisError("cancelled", "Client disconnected") }
         let allowed: Set<String> = ["image", "task", "select", "reference_boxes", "max_new_tokens", "max_pixels",
                                     "exempt_coord_penalty", "primitive", "box", "candidate_boxes"]
@@ -137,8 +147,54 @@ final class WevisResident: @unchecked Sendable {
             }
             referenceBoxes = try list.map { try wevisBox($0, width: width, height: height) }
         }
-        let promptTask = (request["primitive"] as? String).map { $0 == "presence" ? "referring" : "matting" } ?? task
+        let primitive: String?
+        if let raw = request["primitive"] {
+            guard let name = raw as? String, ["presence", "box_score", "matte"].contains(name) else {
+                throw WevisError("invalid_request", "Unknown primitive")
+            }
+            guard !select.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw WevisError("invalid_request", "A visual primitive needs a nonempty select")
+            }
+            primitive = name
+            switch name {
+            case "presence":
+                guard request["box"] == nil, request["candidate_boxes"] == nil else {
+                    throw WevisError("invalid_request", "presence takes no boxes")
+                }
+            case "matte":
+                guard let box = request["box"], request["candidate_boxes"] == nil else {
+                    throw WevisError("invalid_request", "matte needs a box and takes no candidate_boxes")
+                }
+                _ = try wevisBox(box, width: width, height: height)
+            default:
+                guard let box = request["box"], let values = request["candidate_boxes"] as? [Any], !values.isEmpty,
+                      values.count <= Int(Int32.max) else {
+                    throw WevisError("invalid_request", "box_score needs a reference box and candidate_boxes")
+                }
+                _ = try wevisBox(box, width: width, height: height)
+                for candidate in values { _ = try wevisBox(candidate, width: width, height: height) }
+            }
+        } else {
+            primitive = nil
+            guard request["box"] == nil, request["candidate_boxes"] == nil else {
+                throw WevisError("invalid_request", "box and candidate_boxes belong to primitive requests")
+            }
+        }
+        if let raw = request["max_pixels"] { _ = try wevisInteger(raw, name: "max_pixels") }
+        if let raw = request["max_new_tokens"] { _ = try wevisInteger(raw, name: "max_new_tokens") }
+        if let raw = request["exempt_coord_penalty"] { _ = try wevisBool(raw, name: "exempt_coord_penalty") }
+        let promptTask = primitive.map { $0 == "presence" ? "referring" : "matting" } ?? task
         let prompt = try wevisPrompt(task: promptTask, select: select, boxes: referenceBoxes, width: width, height: height)
+        return Prepared(data: data, width: width, height: height, imageSHA: imageSHA,
+                        task: task, select: select, referenceBoxes: referenceBoxes, prompt: prompt)
+    }
+
+    // This method runs on the same serial queue, under the GPU lock. A cancelled
+    // operation is joined before this method returns and the next request starts.
+    func execute(_ request: [String: Any], prepared: Prepared, cancellation: OpaquePointer) throws -> [String: Any] {
+        let start = ContinuousClock.now
+        let data = prepared.data, width = prepared.width, height = prepared.height, imageSHA = prepared.imageSHA
+        let task = prepared.task, select = prepared.select, referenceBoxes = prepared.referenceBoxes, prompt = prepared.prompt
         let (sess, tok, snap) = try load(cancellation: cancellation)
         guard wevis_session_set_cancel(sess, cancellation) else {
             throw WevisError("runtime", "Cannot bind cancellation to native session")
@@ -163,9 +219,6 @@ final class WevisResident: @unchecked Sendable {
             return try primitiveResult(primitive, request: request, data: data, width: width, height: height,
                                        imageSHA: imageSHA, select: select, suffix: suffix, maxPixels: maxPixels,
                                        sess: sess, tok: tok, snap: snap, start: start)
-        }
-        guard request["box"] == nil, request["candidate_boxes"] == nil else {
-            throw WevisError("invalid_request", "box and candidate_boxes belong to primitive requests")
         }
         let needsMasks = task == "segmentation" || task == "matting"
         guard !needsMasks || snap.decoderURL != nil else { throw WevisError("unavailable", "This reference has no WeVis mask decoder") }

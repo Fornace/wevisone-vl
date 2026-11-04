@@ -67,7 +67,7 @@ final class WevisService: @unchecked Sendable {
         guard bound == 0 else { throw WevisError("socket", String(cString: strerror(errno))) }
         guard lstat(socketPath, &s) == 0 else { throw WevisError("socket", "Cannot inspect created socket") }
         inode = UInt64(s.st_ino)
-        guard chmod(socketPath, 0o600) == 0, listen(fd, 16) == 0 else {
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0, chmod(socketPath, 0o600) == 0, listen(fd, 16) == 0 else {
             unlink(socketPath)
             throw WevisError("socket", String(cString: strerror(errno)))
         }
@@ -107,9 +107,19 @@ final class WevisService: @unchecked Sendable {
                 if client < 0 {
                     let failure = errno
                     if failure == EINTR { continue }
+                    if failure == EWOULDBLOCK || failure == EAGAIN {
+                        usleep(20_000)
+                        continue
+                    }
                     state.lock(); let done = stopped; state.unlock()
                     if !done { fputs("WeVis accept failed: \(String(cString: strerror(failure)))\n", stderr) }
                     break
+                }
+                // Requests use blocking socket I/O with bounded read/write timeouts.
+                guard fcntl(client, F_SETFL, 0) == 0 else {
+                    fputs("WeVis client setup failed: \(String(cString: strerror(errno)))\n", stderr)
+                    close(client)
+                    continue
                 }
                 state.lock()
                 if stopped { close(client); state.unlock(); break }
@@ -215,6 +225,15 @@ final class WevisService: @unchecked Sendable {
             }
             id = suppliedID
             let op = try WevisOperation(), key = UUID()
+            // Tie the monitor to the fd-owning scope, not the success/error branch.
+            // Drain it before the token or descriptor can be released on every path.
+            defer {
+                if let source = monitor {
+                    source.cancel()
+                    monitorStopped.wait()
+                    monitor = nil
+                }
+            }
             state.lock()
             if stopped { state.unlock(); throw WevisError("shutdown", "Service is shutting down") }
             operations[key] = op; state.unlock()
@@ -230,16 +249,25 @@ final class WevisService: @unchecked Sendable {
             }
             readSource.setCancelHandler { monitorStopped.signal() }
             monitor = readSource; readSource.resume()
-            let response = try work.sync { () throws -> [String: Any] in
-                if op.cancelled { throw WevisError("cancelled", "Client disconnected") }
-                let lockFD = try gpuLease(op)
-                defer { if lockFD >= 0 { ftruncate(lockFD, 0); flock(lockFD, LOCK_UN); close(lockFD) } }
-                defer { lastUse = .now }
-                let result = try model.execute(request, cancellation: op.cancellation)
-                guard !op.cancelled else { throw WevisError("cancelled", "Operation joined after cancellation") }
-                return result
+            do {
+                let response = try work.sync { () throws -> [String: Any] in
+                    if op.cancelled { throw WevisError("cancelled", "Client disconnected") }
+                    let prepared = try model.prepare(request, cancellation: op.cancellation)
+                    if op.cancelled { throw WevisError("cancelled", "Client disconnected during request preparation") }
+                    let lockFD = try gpuLease(op)
+                    defer { if lockFD >= 0 { ftruncate(lockFD, 0); flock(lockFD, LOCK_UN); close(lockFD) } }
+                    defer { lastUse = .now }
+                    let result = try model.execute(request, prepared: prepared, cancellation: op.cancellation)
+                    guard !op.cancelled else { throw WevisError("cancelled", "Operation joined after cancellation") }
+                    return result
+                }
+                try send(fd, ["schema": "wevisone-resident/v1", "id": id, "ok": true, "result": response])
+            } catch {
+                let failure = error as? WevisError
+                let detail: [String: Any] = ["kind": failure?.kind ?? "runtime", "message": failure?.message ?? String(describing: error)]
+                fputs("WeVis request \(id) failed: \(detail)\n", stderr)
+                try send(fd, ["schema": "wevisone-resident/v1", "id": id, "ok": false, "error": detail])
             }
-            try send(fd, ["schema": "wevisone-resident/v1", "id": id, "ok": true, "result": response])
         } catch {
             let failure = error as? WevisError
             let detail: [String: Any] = ["kind": failure?.kind ?? "runtime", "message": failure?.message ?? String(describing: error)]
