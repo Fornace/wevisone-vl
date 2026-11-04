@@ -249,26 +249,19 @@ final class WevisService: @unchecked Sendable {
             }
             readSource.setCancelHandler { monitorStopped.signal() }
             monitor = readSource; readSource.resume()
-            do {
-                let response = try work.sync { () throws -> [String: Any] in
-                    if op.cancelled { throw WevisError("cancelled", "Client disconnected") }
-                    let prepared = try model.prepare(request, cancellation: op.cancellation)
-                    if op.cancelled { throw WevisError("cancelled", "Client disconnected during request preparation") }
-                    let lockFD = try gpuLease(op)
-                    defer { if lockFD >= 0 { ftruncate(lockFD, 0); flock(lockFD, LOCK_UN); close(lockFD) } }
-                    defer { lastUse = .now }
-                    fputs("WEVIS_OPERATION_BEGIN \(id)\n", stderr)
-                    let result = try model.execute(request, prepared: prepared, cancellation: op.cancellation)
-                    guard !op.cancelled else { throw WevisError("cancelled", "Operation joined after cancellation") }
-                    return result
-                }
-                try send(fd, ["schema": "wevisone-resident/v1", "id": id, "ok": true, "result": response])
-            } catch {
-                let failure = error as? WevisError
-                let detail: [String: Any] = ["kind": failure?.kind ?? "runtime", "message": failure?.message ?? String(describing: error)]
-                fputs("WeVis request \(id) failed: \(detail)\n", stderr)
-                try send(fd, ["schema": "wevisone-resident/v1", "id": id, "ok": false, "error": detail])
+            let response = try work.sync { () throws -> [String: Any] in
+                if op.cancelled { throw WevisError("cancelled", "Client disconnected") }
+                let prepared = try model.prepare(request, cancellation: op.cancellation)
+                if op.cancelled { throw WevisError("cancelled", "Client disconnected during request preparation") }
+                let lockFD = try gpuLease(op)
+                defer { if lockFD >= 0 { ftruncate(lockFD, 0); flock(lockFD, LOCK_UN); close(lockFD) } }
+                defer { lastUse = .now }
+                fputs("WEVIS_OPERATION_BEGIN \(id)\n", stderr)
+                let result = try model.execute(request, prepared: prepared, cancellation: op.cancellation)
+                guard !op.cancelled else { throw WevisError("cancelled", "Operation joined after cancellation") }
+                return result
             }
+            try send(fd, ["schema": "wevisone-resident/v1", "id": id, "ok": true, "result": response])
         } catch {
             let failure = error as? WevisError
             let detail: [String: Any] = ["kind": failure?.kind ?? "runtime", "message": failure?.message ?? String(describing: error)]
