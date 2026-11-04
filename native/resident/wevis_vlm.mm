@@ -3124,6 +3124,9 @@ bool wevis::WeVisNativeRuntime::score_candidate_likelihood_one_forward(
                 fail("vision_end_and_task tokens are empty");
             }
             if (candidate_boxes01.empty()) fail("candidate_boxes01 is empty");
+            if (candidate_boxes01.size() > std::numeric_limits<size_t>::max() / (kScoredDepths * kLatticeLocals)) {
+                fail("candidate lattice index dimensions overflow");
+            }
             out = CandidateLikelihoodOutput();
             const Clock::time_point totalStart = Clock::now();
 
@@ -3163,6 +3166,12 @@ bool wevis::WeVisNativeRuntime::score_candidate_likelihood_one_forward(
             tokens.push_back(kRefEndToken);
             tokens.push_back(kBoxToken);
             const size_t headRows = tokens.size();
+            // The tree shares rows among candidates. Check the actual deduplicated
+            // size against the owning attention kernel before allocating its mask.
+            if (headRows > static_cast<size_t>(kAttentionKeyCapacity)
+                || lattice.tokens.size() > static_cast<size_t>(kAttentionKeyCapacity) - headRows) {
+                fail("candidate suffix exceeds the 8192-key attention capacity");
+            }
             tokens.insert(tokens.end(), lattice.tokens.begin(), lattice.tokens.end());
             const size_t rows = tokens.size();
 

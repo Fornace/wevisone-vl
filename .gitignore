@@ -6,6 +6,7 @@ __pycache__/
 build/
 native/resident/build-next/
 native/resident/build-tree/
+native/resident/build-checked/
 dist/
 *.egg-info/
 .DS_Store

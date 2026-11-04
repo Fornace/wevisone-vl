@@ -94,10 +94,14 @@ try {
   assert.ok(x1 > 0 && Number.isFinite(x1), 'Presence x1 token has no positive mass');
   const firstTermErrorNats = Math.abs(firstTerm - Math.log(x1));
   const nearestTermsErrorNats = Math.abs(s.nearest_bin_log_probabilities[0] - s.nearest_bin_token_log_probabilities[0].reduce((a, b) => a + b, 0));
+  const cornerWeightError = Math.max(...s.corner_weights.map(weights => Math.abs(weights.reduce((a, b) => a + b, 0) - 1)));
+  const unnormalizedChoiceSum = s.choice_probabilities.reduce((a, b) => a + b, 0);
+  const normalizedChoiceError = Math.abs(unnormalizedChoiceSum - 1);
   const duplicatedCandidateLogError = Math.abs(s.joint_log_probabilities[0] - s.joint_log_probabilities[1]);
   const duplicateChoiceError = Math.abs(s.choice_probabilities[0] - s.choice_probabilities[1]);
   const summary = { firstToken, firstTerm, presenceX1: x1, firstTermErrorNats, nearestTermsErrorNats,
-    duplicatedCandidateLogError, duplicateChoiceError, treeRows: s.tree_rows, headRows: s.head_rows,
+    cornerWeightError, normalizedChoiceError, duplicatedCandidateLogError, duplicateChoiceError,
+    treeRows: s.tree_rows, headRows: s.head_rows,
     scores: s.joint_log_probabilities, choices: s.choice_probabilities, generation: generation.timing, tree: scores.timing,
     sourceBox: matchedBox };
   fs.writeFileSync(path.join(output, 'comparison.json'), JSON.stringify(summary, null, 2), { flag: 'wx' });
@@ -105,6 +109,8 @@ try {
   // A discrepancy is retained and fails. This checks actual output; no fabricated pass.
   assert.ok(firstTermErrorNats <= 1e-4, 'Tree x1 log-probability differs from presence forward');
   assert.ok(nearestTermsErrorNats <= 1e-9, 'Nearest-bin terms do not sum to their reported score');
+  assert.ok(cornerWeightError <= 1e-6, 'Interpolation corner weights do not sum to one');
+  assert.ok(normalizedChoiceError <= 1e-9, 'Candidate probabilities do not sum to one');
   assert.ok(duplicatedCandidateLogError <= 1e-9, 'Duplicate candidate changed likelihood');
   assert.ok(duplicateChoiceError <= 1e-9, 'Duplicate candidates changed choice share');
   // A cancelled, real owner-image request must not leave the following request stalled.
