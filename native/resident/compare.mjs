@@ -120,6 +120,7 @@ try {
   assert.equal(summary.baselineBoxEqual, true, 'Resident box differs from retained producer');
   for (const row of summary.cases) {
     if (row.baselineResponseEqual !== undefined) assert.equal(row.baselineResponseEqual, true, `${row.id}: text differs from retained producer`);
+    if (row.baselineBoxesEqual !== undefined) assert.equal(row.baselineBoxesEqual, true, `${row.id}: box bins differ from retained producer`);
     if (row.foundMatches !== undefined) assert.equal(row.foundMatches, true, `${row.id}: found differs from expected`);
     if (row.presenceMatches !== undefined) assert.equal(row.presenceMatches, true, `${row.id}: primitive presence differs from expected`);
   }
