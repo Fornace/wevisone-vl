@@ -4,6 +4,7 @@ __pycache__/
 *.so
 .Python
 build/
+native/resident/build-next/
 dist/
 *.egg-info/
 .DS_Store

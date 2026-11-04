@@ -34,7 +34,7 @@ try {
   request.max_pixels = 524288;
   request.max_new_tokens = 64;
   request.exempt_coord_penalty = false;
-  const call = async (id, actualRequest = request) => {
+  const call = async (id, actualRequest = request, cancelAfterWrite = false) => {
     const envelope = { schema: 'wevisone-resident/v1', id, request: actualRequest };
     const bytes = Buffer.from(JSON.stringify(envelope) + '\n');
     fs.writeFileSync(path.join(out, id + '.request.json'), bytes, { flag: 'wx' });
@@ -43,7 +43,9 @@ try {
       const client = net.createConnection(socket);
       const chunks = [];
       client.setTimeout(180000, () => { client.destroy(new Error('Native request timed out')); });
-      client.once('connect', () => client.write(bytes));
+      client.once('connect', () => client.write(bytes, () => {
+        if (cancelAfterWrite) { client.destroy(); resolve(null); }
+      }));
       client.on('data', data => {
         chunks.push(data);
         if (data.includes(10)) {
@@ -56,6 +58,10 @@ try {
       client.once('end', () => { if (!chunks.length) reject(new Error('Empty service response')); });
     });
     const wallMS = performance.now() - started;
+    if (raw === null) {
+      fs.writeFileSync(path.join(out, id + '.cancelled.json'), JSON.stringify({ id, cancelledAfterWrite: true, wallMS }), { flag: 'wx' });
+      return { cancelled: true, wallMS };
+    }
     fs.writeFileSync(path.join(out, id + '.response.json'), raw, { flag: 'wx' });
     const response = JSON.parse(raw);
     assert.equal(response.id, id);
@@ -81,8 +87,14 @@ try {
     fs.copyFileSync(planPath, path.join(out, 'plan.json'), fs.constants.COPYFILE_EXCL);
     for (const spec of plan) {
       const payload = { ...JSON.parse(fs.readFileSync(spec.request_path, 'utf8')), ...spec.overrides };
-      const result = await call(spec.id, payload);
+      const result = await call(spec.id, payload, spec.cancel_after_write === true);
       const row = { id: spec.id, wallMS: result.wallMS };
+      if (result.cancelled) {
+        row.cancelled = true;
+        summary.cases.push(row);
+        fs.writeFileSync(path.join(out, 'progress.json'), JSON.stringify(summary, null, 2));
+        continue;
+      }
       if (spec.baseline_path) {
         const base = JSON.parse(fs.readFileSync(spec.baseline_path, 'utf8'));
         row.baselineResponseEqual = base.result.response === result.result.result.response;

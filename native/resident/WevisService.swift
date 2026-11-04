@@ -43,9 +43,10 @@ final class WevisService: @unchecked Sendable {
         guard lstat(parent.path, &s) == 0, (s.st_mode & S_IFMT) == S_IFDIR, s.st_uid == getuid(), (s.st_mode & 0o077) == 0 else {
             throw WevisError("socket", "Socket parent must be an owned private directory: \(parent.path)")
         }
-        guard lstat(socketPath, &s) != 0, errno == ENOENT else {
-            throw WevisError("socket", "Socket path already exists; no listener or stale socket will be replaced: \(socketPath)")
+        if lstat(socketPath, &s) == 0 {
+            throw WevisError("socket_exists", "Refusing existing path \(socketPath) uid=\(s.st_uid) inode=\(s.st_ino); the owning process must retire it")
         }
+        guard errno == ENOENT else { throw WevisError("socket", String(cString: strerror(errno))) }
         let bytes = Array(socketPath.utf8)
         var address = sockaddr_un()
         guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { throw WevisError("socket", "Unix socket path is too long") }
@@ -197,8 +198,10 @@ final class WevisService: @unchecked Sendable {
             readSource.setEventHandler {
                 var byte: UInt8 = 0
                 let n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
-                if n == 0 || (n < 0 && errno != EWOULDBLOCK && errno != EINTR) { op.cancel() }
-                if n > 0 { op.cancel() } // one operation per connection
+                if n >= 0 || (errno != EWOULDBLOCK && errno != EINTR) {
+                    op.cancel() // disconnect or extra bytes: one operation per connection
+                    readSource.cancel() // do not spin on an unread byte or repeated EOF
+                }
             }
             readSource.setCancelHandler { monitorStopped.signal() }
             monitor = readSource; readSource.resume()
