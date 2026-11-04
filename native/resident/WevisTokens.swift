@@ -88,6 +88,19 @@ struct WevisParsed {
     }
 }
 
+// Only the released counting suffix is parsed. Keep the raw model response too;
+// never replace a missing or malformed model count with a shape count.
+func wevisReportedCount(_ response: String) throws -> Int? {
+    let pattern = #"Total number:\s*([0-9]+)(?=\s*\.?(?:\s|$))"#
+    let expression = try NSRegularExpression(pattern: pattern)
+    let range = NSRange(response.startIndex..<response.endIndex, in: response)
+    let matches = expression.matches(in: response, range: range)
+    guard matches.count <= 1 else { throw WevisError("malformed_output", "Count response contains multiple totals") }
+    guard let match = matches.first, let numberRange = Range(match.range(at: 1), in: response) else { return nil }
+    guard let count = Int(response[numberRange]) else { throw WevisError("malformed_output", "Count exceeds integer range") }
+    return count
+}
+
 func wevisPrompt(task: String, select: String, boxes: [[Double]], width: Int, height: Int) throws -> String {
     let trimmed = select.trimmingCharacters(in: .whitespacesAndNewlines)
     let labels = select.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

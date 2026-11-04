@@ -255,8 +255,19 @@ final class WevisResident: @unchecked Sendable {
         let parsed = try WevisParsed(tokens: ids, tokenizer: tok)
         let boxes = parsed.shapes.filter { $0.kind == "box" }
         let points = parsed.shapes.filter { $0.kind == "point" }
+        // Count answers can explicitly encode zero without emitting a shape.
+        // This parses only the released producer's literal output format and is
+        // kept separate from inferred counts of successfully parsed shapes.
+        let countTask = task == "count_box" || task == "count_point"
+        let reportedCount = countTask ? try wevisReportedCount(response) : nil
+        let explicitZero = reportedCount == 0 && parsed.shapes.isEmpty
+        if reportedCount == 0 && !parsed.shapes.isEmpty {
+            throw WevisError("malformed_output", "Count response declares zero with nonempty shapes: \(response)")
+        }
         let found = !parsed.shapes.isEmpty || (task == "freeform" && parsed.absentRefs.isEmpty && !response.isEmpty)
-        guard found || !parsed.absentRefs.isEmpty else { throw WevisError("no_shape", "No explicit absence or supported result: \(response)") }
+        guard found || !parsed.absentRefs.isEmpty || explicitZero else {
+            throw WevisError("no_shape", "No explicit absence or supported result: \(response)")
+        }
         if found, task == "point" || task == "count_point", points.isEmpty {
             throw WevisError("malformed_output", "Point task produced no points: \(response)")
         }
@@ -270,7 +281,14 @@ final class WevisResident: @unchecked Sendable {
             "points": points.map { $0.json(width: width, height: height) },
             "parse": ["method": "token_ids", "n_boxes": boxes.count, "n_points": points.count,
                       "stopped_on_eos": native.stopped_on_eos, "budget_exhausted": native.budget_exhausted]]
-        if !found { result["absent"] = ["explicit": true, "refs": parsed.absentRefs] }
+        if let reportedCount { result["reported_count"] = reportedCount }
+        if !found {
+            if explicitZero {
+                result["absent"] = ["explicit": true, "refs": [select], "basis": "reported_count_zero"]
+            } else {
+                result["absent"] = ["explicit": true, "refs": parsed.absentRefs]
+            }
+        }
         var decoderMS = 0.0
         if needsMasks, found {
             guard parsed.objectCount == boxes.count, parsed.objectCount == native.n_obj, let states = native.obj_states,
