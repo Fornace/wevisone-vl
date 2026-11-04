@@ -20,6 +20,22 @@ One shot, one process, no daemon. Machine JSON on stdout, logs on stderr,
 nonzero exit on any failure. `--cpu` forces CPU execution, `--gpu-layers N`
 controls Metal offload, `--dry-run` prints the request without loading weights.
 
+The context is sized to the request (`prompt tokens + decode budget`, `--n-ctx` to
+override), so the KV cache tracks the image actually used instead of the largest one
+the preprocessor allows.
+
+Three answers are not failures:
+
+* **absent target** - the model answered with an absence word (`<box>none</box>`), so
+  `result.found` is `false`, `result.absent.form` names the word and `result.box` is null;
+* **freeform** - `--task freeform` answers in prose, returned as `result.text`;
+* **truncation** - an answer cut by the decode budget is *not* one of those: it exits 7
+  with kind `truncated`, because a partial counting or OCR list must never look complete.
+
+Exit codes: `0` ok, `2` usage, `3` input or model reference, `4` runtime init,
+`5` preprocess/tokenize/prefill/decode/context, `6` malformed answer (no shape, no
+absence, no prose), `7` truncated answer.
+
 ```json
 {
   "schema": "wevisone-ground/v1",
@@ -31,6 +47,7 @@ controls Metal offload, `--dry-run` prints the request without loading weights.
     "prompt": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n..."
   },
   "result": {
+    "found": true,
     "box": {
       "space": "source_image_pixels", "origin": "top_left", "format": "xyxy",
       "xyxy_px": [400.384, 437.248, 623.616, 780.288],
@@ -59,11 +76,17 @@ controls Metal offload, `--dry-run` prints the request without loading weights.
               "closure": {"manifest": "<ref>/lib/closure.json", "sha256": "...",
                           "files_verified": 11, "digest_ms": 10.4,
                           "backends": [{"name": "MTL", "path": "<ref>/bin/libggml-metal.so"}, ...]},
-              "vision": {"source": "generation.json", "min_pixels": 16384, "max_pixels": 524288,
-                         "image_min_tokens": 16, "image_max_tokens": 512, "image_tokens": 484,
-                         "token_grid": [22, 22], "processed_px": [704, 704]}},
+              "vision": {"source": "processor_config.json image_processor.size",
+                         "min_pixels": 65536, "max_pixels": 16777216,
+                         "image_min_tokens": 64, "image_max_tokens": 16384, "image_tokens": 1024,
+                         "token_grid": [32, 32], "processed_px": [1024, 1024],
+                         "preprocess": {"source_px": [1024, 1024], "target_px": [1024, 1024],
+                                        "align_px": 32, "resized": false,
+                                        "resize": "bicubic", "padding": "none"}}},
   "sampling": {"greedy": true, "source": "generation.json", "do_sample": false, "temperature": 0,
-               "repetition_penalty": 1.05, "max_new_tokens": 64, "stop_token_ids": [151645, 151643]},
+               "repetition_penalty": 1.05, "max_new_tokens": 4096,
+               "max_new_tokens_source": "released default (engine.py generate_text)",
+               "stop_token_ids": [151645, 151643]},
   "tokens": {"prompt": 523, "prompt_positions": 61, "generated": 15},
   "timing": {"total_ms": 80905.7, "model_load_ms": 348.9, "weights_digest_ms": 3237.9,
              "prefill_ms": 72824.8, "decode_ms": 2736.7}
@@ -100,21 +123,24 @@ consumer: the consumer passes a model reference and receives one JSON object.
 | referring prompt | `Locate the instances that match the following description: <phrase>.` | released `prompts.py` |
 | turn layout | ChatML, image marker before the text, generation prompt appended | released `chat_template.jinja` |
 | decoding | greedy, `temperature 0`, repetition penalty `1.05` over seen ids | `generation.json` |
-| vision budget | `min_pixels 16384`, `max_pixels 524288` -> 16..512 image tokens | `generation.json` |
+| decode budget | `4096` tokens (counting and OCR need room to finish) | `generation.json` `max_new_tokens` when present, else the released `engine.py generate_text` default |
+| vision budget | the model's own preprocessor limits: `min_pixels 65536`, `max_pixels 16777216` | `processor_config.json` `image_processor.size` (`shortest_edge` / `longest_edge`); `generation.json` `min_pixels`/`max_pixels` only as a fallback |
+| preprocessing | patch-aligned `smart_resize` to the budget, Pillow bicubic, no padding | released `processor_config.json` (`Qwen2VLImageProcessor`, `resample 3`) |
 | stop tokens | `151645` `<\|im_end\|>`, `151643` `<\|endoftext\|>` | `native.json` `decode` (`generation_config.json` eos ids) |
-| decode budget | `max_new_tokens 64` | `native.json` `decode` |
 | patch / merge | `16` / `2` | `native.json` `processor`, checked against `processor_config.json` |
 | token ids | `<|image_pad|>` 151655, `<OBJ>` 152678 | `native.json` `tokenizer`, checked against the loaded GGUF vocab |
-| coordinate space | bins `0..1000` of the image the model saw, `bin/1000*dim` | released `parser.py` |
+| coordinate space | bins `0..1000` of the resized image, `bin/1000*source_dim` | released `parser.py` |
 | answer grammar | `<ref>label</ref><box><x1><y1><x2><y2>,...</box>` | released `parser.py` |
 | runtime | llama.cpp `0.7.0`, build 11669, commit `620d2225c` | installed runtime, packaged in the reference closure |
 
 Run settings are read from the released `generation.json` in the reference, not
-from a private copy. `temperature`, `do_sample`, `repetition_penalty`, `min_pixels`
-and `max_pixels` must be present there; a missing key, `do_sample true`, a pixel
-budget that is not a whole number of 1024-pixel image tokens, or a value that
+from a private copy. `temperature`, `do_sample`, `repetition_penalty`,
+`min_pixels` and `max_pixels` must be present there; a missing key, `do_sample true`, a
+pixel budget that is not a whole number of 1024-pixel image tokens, or a value that
 contradicts a legacy `native.json` copy fails with `config_missing`,
-`config_unsupported` or `config_conflict` instead of being reinterpreted.
+`config_unsupported` or `config_conflict` instead of being reinterpreted. The pixel
+budget that is actually used comes from `processor_config.json` when the checkpoint
+declares one, and `native.json` no longer caps the decode budget.
 
 The repetition penalty is applied exactly like `transformers.RepetitionPenaltyLogitsProcessor`
 (`score < 0 ? score * p : score / p`) over every id present in prompt + generated
@@ -124,6 +150,35 @@ repetition_penalty=1.05, do_sample=False)` does.
 `--task referring` is the default. `detection`, `ocr_grounding`, `point` and
 `freeform` reuse the same released prompt family. `matting` and `segmentation`
 are rejected: they need the alpha decoder, which is not this producer.
+
+## Preprocessing
+
+The released processor resizes the source to the patch-aligned target for the pixel
+budget and does not pad: `smart_resize` aligns both edges to `patch*merge` and fits
+the budget by scaling both edges with one factor, then the image is resampled with
+`PIL.Image.BICUBIC` (`processor_config.json`, `resample 3`).
+
+The budget is the checkpoint's own preprocessor limit, `image_processor.size`:
+`shortest_edge` is `min_pixels` and `longest_edge` is `max_pixels` (total pixel counts in
+`Qwen2VLImageProcessor`). It outranks the Fornace `generation.json` budget, which is a
+private cap, because a producer that overrides the model's own preprocessing with a
+smaller number blinds the model: `max_pixels 524288` turns a 1024x1024 photo into a
+704x704 encode (484 image tokens) while the model's own limit keeps it at native
+resolution (1024 tokens). The chosen source and values are reported in `runtime.vision`.
+
+llama.cpp's `dyn_size` preprocessor (`mtmd_image_preprocessor_dyn_size`) computes the
+same target but then fits the image *inside* it with `PAD_CEIL` and letterboxes the
+remainder, so the model sees content smaller than its canvas at a non-zero offset and
+every predicted bin lands displaced. The producer therefore applies the released
+resize itself and hands mtmd a bitmap that already has the target size:
+`img_tool::resize` returns the buffer unchanged when source and target sizes match, so
+no pad is inserted and no second resample touches the pixels. Bins then read back onto
+the source as `bin/1000*source_dim`, exactly the released parser's rule, with no
+compensating offset.
+
+The geometry the model actually saw is asserted after tokenize: the decoded image-token
+grid must be exactly `target/32`, otherwise the run fails with `preprocess` instead of
+reporting boxes in a frame it cannot map.
 
 ## Build
 
@@ -222,7 +277,9 @@ With the released image `.../r15/src/label.png` (1024x1024), selector
 * answer `<ref>the front paper label on the bottle</ref><box><391><427><609><762></box>`,
   parsed to `[400, 437, 624, 780]` source pixels, identical on a repeat run;
 * an independent vision check of the same image places the front paper label at
-  `389, 425, 609, 763`, i.e. within about 15 px of the native box.
+  `389, 425, 608, 763`; the `704x704`/`max_pixels 524288` encode reports
+  `[400.4, 437.2, 623.6, 780.3]`, 11 to 17 px right and low of it, which is the encode
+  size and not the preprocessing geometry (see below).
 
 The same request through the packaged closure, run from a copy of the reference at
 a different path with an empty environment (`env -i`), produced the identical box
@@ -234,6 +291,23 @@ a tampered closure file, a missing closure manifest, a conflicting legacy
 `native.json` value, `do_sample true`, an unaligned pixel budget and a declared
 token text that disagrees with the loaded GGUF each abort with their documented
 kind and a nonzero exit.
+
+### Preprocessing and answer-route checks (CPU, no model run)
+
+* `smart_resize` matches transformers' `qwen2_vl` formula on 1080 source-size and budget
+  combinations (including the `h/factor` ties that `round()` settles to even), 0 mismatches;
+* the bicubic resample matches `PIL.Image.BICUBIC` on the three real owner images
+  (1024x1024 label, 1024x1024 apple, 1344x768 table): max per-channel difference 1 to 2
+  of 255, mean below 0.01, and byte-identical when the budget needs no resize, while a
+  bilinear control of the same target differs by up to 27 levels;
+* the answer classifier treats exactly the released absence words as absence:
+  `<ref>a yellow school bus</ref><box>none</box>` (the verbatim answer from the L5
+  evidence), `<box>None</box>` and `<box> none </box>` become `found false` with
+  `absent.form`, while `<box>abcdef</box>`, `<box><391><427></box>`, `<box></box>`,
+  plain prose and a cut `<box><3` still fail with `no_shape`;
+* a dry run on the reference reports `vision.source
+  processor_config.json image_processor.size`, `min_pixels 65536`, `max_pixels 16777216`,
+  `image_max_tokens 16384` and `sampling.max_new_tokens 4096`.
 
 Not measured here: Metal execution. The CPU runs above are correctness checks, not
 latency measurements, and they ran on a machine busy with another job. The closure
