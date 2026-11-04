@@ -391,8 +391,15 @@ bool decodeImage(const uint8_t *bytes, size_t length, Rgb8Image &out, std::strin
 }
 
 // ---------------------------------------------------------------------------------------------
-// Pillow bicubic resampling (a = -0.5), separable, one uint8 rounding per pass.
+// Pillow bicubic resampling (a = -0.5): separable, Pillow's released semantics — normalized
+// double coefficients quantized to 22 fractional bits, int32 accumulation biased by half a step,
+// one uint8 rounding per pass. This mirrors Pillow's Resample.c coefficients exactly as
+// llama.cpp's mtmd-image.cpp resize_pillow carries them; both axes use the same pixel-center
+// mapping whether the axis is upsampled or downsampled.
 // ---------------------------------------------------------------------------------------------
+constexpr int kResamplePrecisionBits = 32 - 8 - 2; // 22 fractional bits, Pillow COEFFS precision
+constexpr int32_t kResampleRoundBias = int32_t(1) << (kResamplePrecisionBits - 1);
+
 double bicubicWeight(double x) {
     const double a = -0.5;
     if (x < 0.0) x = -x;
@@ -403,7 +410,7 @@ double bicubicWeight(double x) {
 
 struct Contrib {
     int start = 0;
-    std::vector<float> weights;
+    std::vector<int32_t> weights; // normalized weight * 2^22, rounded away from zero
 };
 
 void precomputeContribs(int inSize, int outSize, std::vector<Contrib> &contribs) {
@@ -411,6 +418,7 @@ void precomputeContribs(int inSize, int outSize, std::vector<Contrib> &contribs)
     const double scale = static_cast<double>(inSize) / static_cast<double>(outSize);
     const double filterScale = scale < 1.0 ? 1.0 : scale;
     const double support = 2.0 * filterScale;
+    const double weightScale = std::ldexp(1.0, kResamplePrecisionBits);
     for (int out = 0; out < outSize; ++out) {
         const double center = (static_cast<double>(out) + 0.5) * scale;
         int start = static_cast<int>(center - support + 0.5);
@@ -421,22 +429,32 @@ void precomputeContribs(int inSize, int outSize, std::vector<Contrib> &contribs)
             start = std::min(std::max(start, 0), std::max(inSize - 1, 0));
             end = start + 1;
         }
-        Contrib &contrib = contribs[static_cast<size_t>(out)];
-        contrib.start = start;
-        contrib.weights.resize(static_cast<size_t>(end - start));
+        const int count = end - start;
+        std::vector<double> weights(static_cast<size_t>(count));
         double total = 0.0;
-        for (int index = 0; index < end - start; ++index) {
+        for (int index = 0; index < count; ++index) {
             const double weight = bicubicWeight(
                 (static_cast<double>(index + start) + 0.5 - center) / filterScale);
-            contrib.weights[static_cast<size_t>(index)] = static_cast<float>(weight);
+            weights[static_cast<size_t>(index)] = weight;
             total += weight;
         }
-        if (total != 0.0) {
-            for (float &weight : contrib.weights) {
-                weight = static_cast<float>(static_cast<double>(weight) / total);
-            }
+        Contrib &contrib = contribs[static_cast<size_t>(out)];
+        contrib.start = start;
+        contrib.weights.resize(static_cast<size_t>(count));
+        for (int index = 0; index < count; ++index) {
+            double weight = weights[static_cast<size_t>(index)];
+            if (total != 0.0) weight /= total;
+            // Pillow adds +/- 0.5 and truncates toward zero, so an exact half rounds away from zero.
+            contrib.weights[static_cast<size_t>(index)] = static_cast<int32_t>(
+                weight * weightScale + (weight < 0.0 ? -0.5 : 0.5));
         }
     }
+}
+
+inline uint8_t clipFixed8(int32_t value) {
+    if (value < 0) return 0;
+    if (value > 255) return 255;
+    return static_cast<uint8_t>(value);
 }
 
 void resampleRgbBicubic(const uint8_t *source, int sourceWidth, int sourceHeight,
@@ -454,13 +472,14 @@ void resampleRgbBicubic(const uint8_t *source, int sourceWidth, int sourceHeight
         for (int x = 0; x < destinationWidth; ++x) {
             const Contrib &contrib = horizontal[static_cast<size_t>(x)];
             for (int channel = 0; channel < 3; ++channel) {
-                double sum = 0.0;
+                int32_t sum = kResampleRoundBias;
                 for (size_t index = 0; index < contrib.weights.size(); ++index) {
-                    sum += static_cast<double>(contrib.weights[index])
-                        * static_cast<double>(row[(static_cast<size_t>(contrib.start) + index) * 3
-                                                  + static_cast<size_t>(channel)]);
+                    sum += static_cast<int32_t>(row[(static_cast<size_t>(contrib.start) + index) * 3
+                                                    + static_cast<size_t>(channel)])
+                        * contrib.weights[index];
                 }
-                outRow[static_cast<size_t>(x) * 3 + static_cast<size_t>(channel)] = clip8(sum);
+                outRow[static_cast<size_t>(x) * 3 + static_cast<size_t>(channel)] =
+                    clipFixed8(sum >> kResamplePrecisionBits);
             }
         }
     }
@@ -470,17 +489,18 @@ void resampleRgbBicubic(const uint8_t *source, int sourceWidth, int sourceHeight
             destination + static_cast<size_t>(y) * static_cast<size_t>(destinationWidth) * 3;
         for (int x = 0; x < destinationWidth; ++x) {
             for (int channel = 0; channel < 3; ++channel) {
-                double sum = 0.0;
+                int32_t sum = kResampleRoundBias;
                 for (size_t index = 0; index < contrib.weights.size(); ++index) {
-                    sum += static_cast<double>(contrib.weights[index])
-                        * static_cast<double>(
-                            intermediate[((static_cast<size_t>(contrib.start) + index)
-                                          * static_cast<size_t>(destinationWidth)
-                                          + static_cast<size_t>(x))
-                                             * 3
-                                         + static_cast<size_t>(channel)]);
+                    sum += static_cast<int32_t>(
+                               intermediate[((static_cast<size_t>(contrib.start) + index)
+                                             * static_cast<size_t>(destinationWidth)
+                                             + static_cast<size_t>(x))
+                                                * 3
+                                            + static_cast<size_t>(channel)])
+                        * contrib.weights[index];
                 }
-                outRow[static_cast<size_t>(x) * 3 + static_cast<size_t>(channel)] = clip8(sum);
+                outRow[static_cast<size_t>(x) * 3 + static_cast<size_t>(channel)] =
+                    clipFixed8(sum >> kResamplePrecisionBits);
             }
         }
     }
@@ -1903,6 +1923,12 @@ struct wevis::WeVisNativeRuntime::Impl {
         if (!smartResize(image.height, image.width, kMergeFactor, minPixels, maxPixels, targetHeight,
                          targetWidth, decodeError)) {
             fail(decodeError);
+        }
+        const int64_t imageRows = (static_cast<int64_t>(targetWidth) / kPatchSize)
+            * (static_cast<int64_t>(targetHeight) / kPatchSize) / (kMergeSize * kMergeSize);
+        if (imageRows + static_cast<int64_t>(systemAndVisionStartTokens.size()) + 1
+            >= kAttentionKeyCapacity) {
+            fail("image prefix exceeds native 8192-key attention capacity");
         }
         std::vector<uint8_t> resized(static_cast<size_t>(targetWidth) * targetHeight * 3);
         resampleRgbBicubic(image.pixels.data(), image.width, image.height, resized.data(),

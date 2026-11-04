@@ -17,7 +17,7 @@ const socket = path.join(process.env.HOME, 'works/scratch', `wevis-${process.pid
 fs.mkdirSync(path.dirname(socket), { mode: 0o700, recursive: true });
 const log = fs.openSync(path.join(out, 'service.log'), 'wx', 0o600);
 const digest = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
-fs.writeFileSync(path.join(out, 'binding.json'), JSON.stringify({ binary, binarySHA256: digest(binary), reference, referenceSHA256: digest(reference), requestPath, requestSHA256: digest(requestPath), baselinePath, baselineSHA256: digest(baselinePath) }, null, 2));
+fs.writeFileSync(path.join(out, 'binding.json'), JSON.stringify({ driverSHA256: digest(new URL(import.meta.url)), binary, binarySHA256: digest(binary), reference, referenceSHA256: digest(reference), requestPath, requestSHA256: digest(requestPath), baselinePath, baselineSHA256: digest(baselinePath) }, null, 2));
 const child = spawn(binary, ['--reference', reference, '--socket', socket, '--idle-seconds=300', '--external-gpu-lock'], { stdio: ['ignore', 'ignore', log] });
 const exited = once(child, 'exit');
 let timeout;
