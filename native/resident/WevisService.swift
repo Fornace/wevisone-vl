@@ -24,6 +24,8 @@ final class WevisService: @unchecked Sendable {
     private let state = NSLock()
     private var stopped = false
     private var operations: [UUID: WevisOperation] = [:]
+    private let accepting = DispatchGroup()
+    private var activeClient: Int32?
     private var listener: Int32 = -1
     private var inode: UInt64 = 0
     private var lastUse = ContinuousClock.now
@@ -73,6 +75,9 @@ final class WevisService: @unchecked Sendable {
     }
 
     func serve() throws {
+        state.lock()
+        defer { state.unlock() }
+        guard !stopped else { throw WevisError("shutdown", "Service is shutting down") }
         try openListener()
         let idle = DispatchSource.makeTimerSource(queue: work)
         idle.schedule(deadline: .now() + idleSeconds, repeating: idleSeconds)
@@ -86,18 +91,32 @@ final class WevisService: @unchecked Sendable {
         self.pressure = pressure; pressure.resume()
         fputs("WEVIS_READY \(socketPath)\n", stderr)
         let fd = listener
+        accepting.enter()
         DispatchQueue.global(qos: .utility).async { [self] in
+            defer {
+                state.lock()
+                close(fd)
+                if listener == fd { listener = -1 }
+                state.unlock()
+                accepting.leave()
+            }
             while true {
+                state.lock(); let done = stopped; state.unlock()
+                if done { break }
                 let client = accept(fd, nil, nil)
                 if client < 0 {
-                    if errno == EINTR { continue }
+                    let failure = errno
+                    if failure == EINTR { continue }
                     state.lock(); let done = stopped; state.unlock()
-                    if !done { fputs("WeVis accept failed: \(String(cString: strerror(errno)))\n", stderr) }
+                    if !done { fputs("WeVis accept failed: \(String(cString: strerror(failure)))\n", stderr) }
                     break
                 }
-                // Service operations are serial, including transport admission. Later consumers
-                // wait in the kernel listen backlog rather than retaining image-sized buffers
-                // and blocked threads in this process.
+                state.lock()
+                if stopped { close(client); state.unlock(); break }
+                activeClient = client
+                state.unlock()
+                // Serial transport admission keeps subsequent image-sized requests in the
+                // listen backlog. Shutdown wakes and joins even a partially read request.
                 handle(client)
             }
         }
@@ -107,12 +126,15 @@ final class WevisService: @unchecked Sendable {
         state.lock()
         if stopped { state.unlock(); return }
         stopped = true
-        let fd = listener; listener = -1
         let current = Array(operations.values)
+        // The accept loop and handle() own close. Wake their blocking I/O under the
+        // same state lock that protects descriptor retirement, without an fd reuse race.
+        if listener >= 0 { Darwin.shutdown(listener, SHUT_RDWR) }
+        if let activeClient { Darwin.shutdown(activeClient, SHUT_RDWR) }
         state.unlock()
         current.forEach { $0.cancel() }
-        if fd >= 0 { Darwin.shutdown(fd, SHUT_RDWR); close(fd) }
         idle?.cancel(); pressure?.cancel()
+        accepting.wait()
         work.sync { model.unload() }
         var s = stat()
         if lstat(socketPath, &s) == 0, UInt64(s.st_ino) == inode, s.st_uid == getuid(), (s.st_mode & S_IFMT) == S_IFSOCK {
@@ -160,7 +182,10 @@ final class WevisService: @unchecked Sendable {
         let monitorStopped = DispatchSemaphore(value: 0)
         defer {
             if let monitor { monitor.cancel(); monitorStopped.wait() }
+            state.lock()
+            if activeClient == fd { activeClient = nil }
             close(fd)
+            state.unlock()
         }
         var noSigPipe: Int32 = 1
         var transportTimeout = timeval(tv_sec: Int(idleSeconds), tv_usec: 0)
@@ -254,7 +279,7 @@ final class WevisService: @unchecked Sendable {
             let signals = [SIGINT, SIGTERM].map { number -> DispatchSourceSignal in
                 signal(number, SIG_IGN)
                 let source = DispatchSource.makeSignalSource(signal: number, queue: signalQueue)
-                source.setEventHandler { service.shutdown(); exit(128 + number) }
+                source.setEventHandler(handler: { @Sendable in service.shutdown(); exit(128 + number) })
                 source.resume(); return source
             }
             try service.serve()
