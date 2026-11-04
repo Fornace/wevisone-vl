@@ -22,6 +22,11 @@ namespace {
 // and the x1 readout publishes one bin per 1/1000 plus the residual bin.
 constexpr size_t kObjStateStride = 2048;
 constexpr size_t kX1BinCount = 1001;
+// Shapes this ABI asserts on the candidate-likelihood output. The runtime publishes 16 lattice
+// corners and four coordinate tokens per candidate; a different stride truncates or overruns the
+// arrays, so it fails the call instead.
+constexpr size_t kCandidateCornerCount = WEVIS_CANDIDATE_CORNER_COUNT;
+constexpr size_t kCandidateCoordTokenCount = WEVIS_CANDIDATE_COORD_TOKEN_COUNT;
 
 void copy_error(const char * message, char * error_buf, size_t error_cap) {
     if (error_buf == nullptr || error_cap == 0) return;
@@ -950,6 +955,214 @@ bool wevis_session_matte_one_forward(
 void wevis_free_matte_result(wevis_matte_result * result) {
     if (!result) return;
     std::free(result->alpha_u8);
+    std::memset(result, 0, sizeof(*result));
+}
+
+bool wevis_session_score_candidate_likelihood(
+    wevis_session * session,
+    const uint8_t * image_bytes,
+    size_t image_len,
+    const int32_t * sys_vis_start_tokens,
+    size_t n_sys_vis_start,
+    const int32_t * vis_end_task_tokens,
+    size_t n_vis_end_task,
+    const int32_t * label_tokens,
+    size_t n_label_tokens,
+    const float * candidate_boxes01,
+    int32_t n_candidates,
+    int32_t min_pixels,
+    int32_t max_pixels,
+    wevis_candidate_likelihood_result * out_result,
+    char * error_buf,
+    size_t error_cap
+) {
+    if (out_result == nullptr) {
+        copy_error("out_result is null", error_buf, error_cap);
+        return false;
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+    return guarded([&]() -> bool {
+        if (session == nullptr) {
+            copy_error("session is null", error_buf, error_cap);
+            return false;
+        }
+        std::string error;
+        std::vector<int32_t> sys_tokens;
+        std::vector<int32_t> task_tokens;
+        std::vector<int32_t> label;
+        if (!validate_image(image_bytes, image_len, error)
+            || !validate_pixel_budget(min_pixels, max_pixels, error)
+            || !copy_tokens(sys_vis_start_tokens, n_sys_vis_start, "sys_vis_start_tokens",
+                            sys_tokens, error)
+            || !copy_tokens(vis_end_task_tokens, n_vis_end_task, "vis_end_task_tokens",
+                            task_tokens, error)
+            || !copy_tokens(label_tokens, n_label_tokens, "label_tokens", label, error)) {
+            copy_error(error, error_buf, error_cap);
+            return false;
+        }
+        if (n_candidates <= 0) {
+            copy_error("n_candidates must be positive, got " + std::to_string(n_candidates),
+                       error_buf, error_cap);
+            return false;
+        }
+        const size_t candidate_count = static_cast<size_t>(n_candidates);
+        size_t token_slots = 0;
+        size_t corner_slots = 0;
+        if (!checked_count(candidate_count, kCandidateCoordTokenCount, token_slots)) {
+            copy_error("n_candidates " + std::to_string(n_candidates)
+                       + " coordinate-token count overflows the addressable range",
+                       error_buf, error_cap);
+            return false;
+        }
+        if (!checked_count(candidate_count, kCandidateCornerCount, corner_slots)) {
+            copy_error("n_candidates " + std::to_string(n_candidates)
+                       + " corner count overflows the addressable range",
+                       error_buf, error_cap);
+            return false;
+        }
+        // The runtime requires finite coordinates inside [0, 1] with x1 < x2 and y1 < y2, so the
+        // boundary rejects them before any frame is decoded or mapped.
+        if (!validate_boxes01(candidate_boxes01, candidate_count, "candidate_boxes01", true,
+                              error)) {
+            copy_error(error, error_buf, error_cap);
+            return false;
+        }
+
+        std::vector<std::vector<float>> boxes(candidate_count, std::vector<float>(4));
+        for (size_t index = 0; index < candidate_count; ++index) {
+            for (size_t axis = 0; axis < 4; ++axis) {
+                boxes[index][axis] = candidate_boxes01[index * 4 + axis];
+            }
+        }
+
+        wevis::CandidateLikelihoodOutput out;
+        if (!session->runtime.score_candidate_likelihood_one_forward(
+                image_bytes, image_len, sys_tokens, task_tokens, label, boxes, min_pixels,
+                max_pixels, out, error)) {
+            copy_error(error, error_buf, error_cap);
+            return false;
+        }
+
+        // Assert the published shapes before anything is allocated: a short vector is a runtime
+        // defect, never a value to truncate or pad.
+        if (out.joint_log_probabilities.size() != candidate_count
+            || out.nearest_bin_log_probabilities.size() != candidate_count
+            || out.choice_probabilities.size() != candidate_count) {
+            copy_error("candidate likelihood returned "
+                       + std::to_string(out.joint_log_probabilities.size()) + " interpolated, "
+                       + std::to_string(out.nearest_bin_log_probabilities.size())
+                       + " nearest-bin and " + std::to_string(out.choice_probabilities.size())
+                       + " choice scores for " + std::to_string(n_candidates) + " candidates",
+                       error_buf, error_cap);
+            return false;
+        }
+        if (out.nearest_bin_tokens.size() != token_slots
+            || out.nearest_bin_token_log_probs.size() != token_slots) {
+            copy_error("candidate likelihood returned "
+                       + std::to_string(out.nearest_bin_tokens.size()) + " coordinate tokens and "
+                       + std::to_string(out.nearest_bin_token_log_probs.size())
+                       + " token log probabilities, expected " + std::to_string(token_slots),
+                       error_buf, error_cap);
+            return false;
+        }
+        if (out.corner_count != WEVIS_CANDIDATE_CORNER_COUNT) {
+            copy_error("candidate likelihood returned corner_count "
+                       + std::to_string(out.corner_count) + ", expected "
+                       + std::to_string(WEVIS_CANDIDATE_CORNER_COUNT), error_buf, error_cap);
+            return false;
+        }
+        if (out.corner_weights.size() != corner_slots) {
+            copy_error("candidate likelihood returned "
+                       + std::to_string(out.corner_weights.size()) + " corner weights, expected "
+                       + std::to_string(corner_slots), error_buf, error_cap);
+            return false;
+        }
+        if (out.candidate_count != n_candidates) {
+            copy_error("candidate likelihood reports " + std::to_string(out.candidate_count)
+                       + " candidates, the request supplied " + std::to_string(n_candidates),
+                       error_buf, error_cap);
+            return false;
+        }
+        if (out.best_index < 0 || static_cast<size_t>(out.best_index) >= candidate_count) {
+            copy_error("candidate likelihood best_index " + std::to_string(out.best_index)
+                       + " is outside [0, " + std::to_string(n_candidates) + ")",
+                       error_buf, error_cap);
+            return false;
+        }
+        if (out.tree_rows < 0 || out.head_rows < 0) {
+            copy_error("candidate likelihood reports " + std::to_string(out.head_rows)
+                       + " head rows and " + std::to_string(out.tree_rows) + " tree rows",
+                       error_buf, error_cap);
+            return false;
+        }
+        for (size_t index = 0; index < token_slots; ++index) {
+            if (out.nearest_bin_tokens[index] < 0) {
+                copy_error("candidate likelihood token id "
+                           + std::to_string(out.nearest_bin_tokens[index]) + " at index "
+                           + std::to_string(index) + " is negative", error_buf, error_cap);
+                return false;
+            }
+        }
+
+        wevis_candidate_likelihood_result result;
+        std::memset(&result, 0, sizeof(result));
+        if (!fill_prefix(out.prefix, result.prefix, error)) {
+            copy_error(error, error_buf, error_cap);
+            return false;
+        }
+        // Every buffer is allocated before any is published, so a failure past this point
+        // releases all six and leaves out_result zeroed.
+        OwnedBuffer<double> joint_buffer;
+        OwnedBuffer<double> nearest_buffer;
+        OwnedBuffer<int32_t> token_buffer;
+        OwnedBuffer<double> token_log_prob_buffer;
+        OwnedBuffer<double> corner_buffer;
+        OwnedBuffer<double> choice_buffer;
+        if (!joint_buffer.resize(candidate_count) || !nearest_buffer.resize(candidate_count)
+            || !token_buffer.resize(token_slots)
+            || !token_log_prob_buffer.resize(token_slots)
+            || !corner_buffer.resize(corner_slots) || !choice_buffer.resize(candidate_count)) {
+            copy_error("cannot allocate the candidate likelihood arrays for "
+                       + std::to_string(n_candidates) + " candidates", error_buf, error_cap);
+            return false;
+        }
+        std::memcpy(joint_buffer.data(), out.joint_log_probabilities.data(),
+                    joint_buffer.bytes());
+        std::memcpy(nearest_buffer.data(), out.nearest_bin_log_probabilities.data(),
+                    nearest_buffer.bytes());
+        std::memcpy(token_buffer.data(), out.nearest_bin_tokens.data(), token_buffer.bytes());
+        std::memcpy(token_log_prob_buffer.data(), out.nearest_bin_token_log_probs.data(),
+                    token_log_prob_buffer.bytes());
+        std::memcpy(corner_buffer.data(), out.corner_weights.data(), corner_buffer.bytes());
+        std::memcpy(choice_buffer.data(), out.choice_probabilities.data(), choice_buffer.bytes());
+
+        result.n_candidates = n_candidates;
+        result.joint_log_probabilities = joint_buffer.release();
+        result.nearest_bin_log_probabilities = nearest_buffer.release();
+        result.nearest_bin_tokens = token_buffer.release();
+        result.nearest_bin_token_log_probs = token_log_prob_buffer.release();
+        result.corner_weights = corner_buffer.release();
+        result.choice_probabilities = choice_buffer.release();
+        result.choice_log_normalizer = out.choice_log_normalizer;
+        result.best_index = out.best_index;
+        result.tree_rows = out.tree_rows;
+        result.head_rows = out.head_rows;
+        result.corner_count = out.corner_count;
+        result.forward_ms = out.forward_ms;
+        result.total_ms = out.total_ms;
+        *out_result = result;
+        return true;
+    }, error_buf, error_cap);
+}
+
+void wevis_free_candidate_likelihood_result(wevis_candidate_likelihood_result * result) {
+    if (!result) return;
+    std::free(result->joint_log_probabilities);
+    std::free(result->nearest_bin_log_probabilities);
+    std::free(result->nearest_bin_tokens);
+    std::free(result->nearest_bin_token_log_probs);
+    std::free(result->corner_weights);
+    std::free(result->choice_probabilities);
     std::memset(result, 0, sizeof(*result));
 }
 

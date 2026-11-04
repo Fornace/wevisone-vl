@@ -98,6 +98,70 @@ struct BoxScoreOutput {
     double total_ms = 0.0;       // wall clock for the call, host work included
 };
 
+// Exact generative likelihood of each supplied candidate box, from ONE forward pass over one
+// shared prefix. This is a different quantity from BoxScoreOutput: it does not condition on any
+// mask and it never compares a candidate with itself. Nothing is generated and no sampling
+// penalty is applied: every number below comes from raw, unpenalized model logits.
+//
+// Score definition, stated exactly. With the teacher-forced head `<ref>{label}</ref><box>` in the
+// KV cache, a box is the four coordinate tokens <x1><y1><x2><y2> that follow it, so its joint
+// conditional log probability is
+//     log P(t1|h) + log P(t2|h,t1) + log P(t3|h,t1,t2) + log P(t4|h,t1,t2,t3),
+// where h is the prefix and every term is a full-vocabulary log-softmax of the row that precedes
+// that token. Both reported definitions are read from the same single forward:
+//   * nearest_bin_log_probabilities[i] is exactly the sum above for the quantized box, whose four
+//     bins are the tokens this runtime's other primitives teacher-force for the same coordinates
+//     (coordinateBin: round half to even). nearest_bin_tokens / nearest_bin_token_log_probs carry
+//     the four tokens and the four raw term-by-term log probabilities it was summed from, so the
+//     sum is auditable and no threshold, temperature or squash sits between them.
+//   * joint_log_probabilities[i] is the near-bin interpolation of the SAME lattice method
+//     (trainer/wevis/jev_primitives.py build_30node_box_lattice_tree + score_box_lattice_tree):
+//     each coordinate contributes its floor/high bin pair with weights (1-w, w), and the score is
+//     logsumexp over the 16 corners of (log corner weight + the four-term path sum for that
+//     corner). A box on exact bins has one corner with weight 1, so the interpolated score then
+//     equals the quantized one exactly; corner_weights exposes the weights that were used.
+// Both are natural logs and strictly monotone in the model's conditional probability. They are
+// NOT comparable across different labels, prefixes or images, and the choice distribution is
+// normalized over the supplied candidate set only.
+struct CandidateLikelihoodOutput {
+    ImagePrefixStats prefix;
+
+    // [n] natural-log joint conditional probability of the four coordinate tokens; the score
+    // above. Higher is more likely under the model for this prefix.
+    std::vector<double> joint_log_probabilities;
+    // [n] the same joint conditional log probability restricted to the single quantized
+    // (nearest-bin) box, with no interpolation weight.
+    std::vector<double> nearest_bin_log_probabilities;
+    // [n * 4] the four coordinate token ids of that quantized box, in x1,y1,x2,y2 order.
+    std::vector<int32_t> nearest_bin_tokens;
+    // [n * 4] each of those tokens' raw log probability under the row that predicts it:
+    // logit - logsumexp(full vocabulary row). These four values sum to
+    // nearest_bin_log_probabilities[i].
+    std::vector<double> nearest_bin_token_log_probs;
+    // [n * 16] the interpolation weight of each lattice corner, in corner order; each
+    // candidate's 16 weights sum to 1. A zero weight marks a corner that is not on the lattice
+    // and therefore contributes no term.
+    std::vector<double> corner_weights;
+
+    // [n] softmax of joint_log_probabilities over the supplied candidates only. This is a
+    // normalisation of the same scores, not a calibrated probability of the box being correct.
+    std::vector<double> choice_probabilities;
+    // The log partition of that normalization.
+    double choice_log_normalizer = 0.0;
+
+    // Argmax of joint_log_probabilities; ties keep the lowest index.
+    int best_index = 0;
+    int candidate_count = 0;
+    // Tree rows actually scored in the one forward (candidates sharing a coordinate-token path
+    // share a row) and the head rows that precede them.
+    int tree_rows = 0;
+    int head_rows = 0;
+    int corner_count = 16;
+
+    double forward_ms = 0.0; // the single GPU command buffer (head + lattice), GPU time
+    double total_ms = 0.0;   // wall clock for the call, host work included
+};
+
 struct MatteOneForwardOutput {
     ImagePrefixStats prefix;
     std::vector<float> t_seg; // [2048]
@@ -190,6 +254,37 @@ public:
         int min_pixels,
         int max_pixels,
         MatteOneForwardOutput & out,
+        std::string & error
+    );
+
+    // Step 2d: exact generative likelihood of each candidate box, ONE forward pass over the shared
+    // `<ref>{label}</ref><box>` prefix.
+    // - The prefix is the full suffix `<task_prompt><|im_end|>\n<|im_start|>assistant\n` followed by
+    //   `<ref>{label}</ref><box>`, so the score is conditioned on the actual task and assistant
+    //   turn, not on the image alone. `vision_end_and_task_tokens` keeps its leading
+    //   `<|vision_end|>`, which the cached prefix already holds.
+    // - The head and every candidate's coordinate-token ancestry are teacher-forced as one tree:
+    //   each row attends to the cached prefix plus only its own ancestors, so candidates cannot
+    //   read each other and all of them share one forward.
+    // - candidate_boxes01: normalized [x1, y1, x2, y2] per candidate, finite and inside [0, 1],
+    //   with x1 < x2 and y1 < y2. They are not conditioned on any reference box and no mask is
+    //   involved.
+    // - Positions follow path depth, not row index; the cached prefix is the shared context.
+    // - Every reported log probability is a raw logit minus the FULL-vocabulary log-softmax
+    //   partition of its own row (wevis_row_logsumexp_f32, one reduction per projected row on the
+    //   GPU): no top-k, no threshold, no candidate subset. Only the requested (row, token) entries
+    //   are read back to the host.
+    // See CandidateLikelihoodOutput for the exact score definition.
+    bool score_candidate_likelihood_one_forward(
+        const uint8_t * image_bytes,
+        size_t image_len,
+        const std::vector<int32_t> & system_and_vision_start_tokens,
+        const std::vector<int32_t> & vision_end_and_task_tokens,
+        const std::vector<int32_t> & label_tokens,
+        const std::vector<std::vector<float>> & candidate_boxes01,
+        int min_pixels,
+        int max_pixels,
+        CandidateLikelihoodOutput & out,
         std::string & error
     );
 

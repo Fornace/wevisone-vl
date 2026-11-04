@@ -257,6 +257,7 @@ final class WevisService: @unchecked Sendable {
                     let lockFD = try gpuLease(op)
                     defer { if lockFD >= 0 { ftruncate(lockFD, 0); flock(lockFD, LOCK_UN); close(lockFD) } }
                     defer { lastUse = .now }
+                    fputs("WEVIS_OPERATION_BEGIN \(id)\n", stderr)
                     let result = try model.execute(request, prepared: prepared, cancellation: op.cancellation)
                     guard !op.cancelled else { throw WevisError("cancelled", "Operation joined after cancellation") }
                     return result

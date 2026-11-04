@@ -61,6 +61,91 @@ kernel void wevis_vision_attention_online_bf16(
     output[qBase + lane + 32u] = bfloat(acc1 * invSum);
 }
 
+struct WeVisTreeAttentionParameters {
+    uint queryCount;
+    uint keyCount;
+    uint queryHeads;
+    uint keyValueHeads;
+    uint headDimension;
+    // Keys [0, sharedKeyCount) are the cached prefix and are visible to every query row; keys
+    // [sharedKeyCount, keyCount) are the suffix rows, and query row r owns suffix row r.
+    uint sharedKeyCount;
+    uint maskWords;        // uint32 words per query row over the suffix rows
+    float scoreScale;
+    uint reserved;
+};
+
+// Tree attention for the WeVis generative candidate likelihood: one shared cached prefix, then a
+// per-query-row ancestor mask over the suffix rows. Row `r` sees every prefix key and exactly the
+// suffix keys whose bit is set in its own mask word block, so two candidates on the tree never
+// read each other's coordinate-token rows.
+//
+// Arithmetic is imagineer_causal_gqa_attention_bf16's, unchanged: one SIMD group per
+// (query row, head), scores and probabilities held in float threadgroup memory, ascending key
+// order, the same float accumulation into P*V. A masked-out key stores -INFINITY and therefore
+// contributes exp(-inf) = 0 to the sum and 0 * v = 0 to the output, so a query row with a fully
+// set mask reproduces that kernel's numbers.
+kernel void wevis_tree_gqa_attention_bf16(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *keyCache [[buffer(1)]],
+    device const bfloat *valueCache [[buffer(2)]],
+    device bfloat *output [[buffer(3)]],
+    constant WeVisTreeAttentionParameters &p [[buffer(4)]],
+    device const uint *rowMask [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]])
+{
+    constexpr uint maximumKeyCount = 8192;
+    threadgroup float scores[maximumKeyCount];
+    uint queryIndex = group.x;
+    uint queryHead = group.y;
+    if (queryIndex >= p.queryCount || queryHead >= p.queryHeads
+        || p.keyCount > maximumKeyCount
+        || (p.headDimension != 64 && p.headDimension != 128)) return;
+    uint headsPerKV = p.queryHeads / p.keyValueHeads;
+    uint keyValueHead = queryHead / headsPerKV;
+    uint dimensionCount = p.headDimension;
+    uint queryBase = (queryIndex * p.queryHeads + queryHead) * dimensionCount;
+    device const uint *maskRow = rowMask + size_t(queryIndex) * size_t(p.maskWords);
+    float localMaximum = -INFINITY;
+    for (uint keyIndex = lane; keyIndex < p.keyCount; keyIndex += 32) {
+        bool visible = keyIndex < p.sharedKeyCount;
+        if (!visible) {
+            uint suffixIndex = keyIndex - p.sharedKeyCount;
+            visible = ((maskRow[suffixIndex >> 5] >> (suffixIndex & 31u)) & 1u) != 0u;
+        }
+        float score = -INFINITY;
+        if (visible) {
+            uint keyBase = (keyIndex * p.keyValueHeads + keyValueHead) * dimensionCount;
+            float sum = 0.0f;
+            for (uint dimension = 0; dimension < dimensionCount; ++dimension) {
+                sum += float(query[queryBase + dimension])
+                    * float(keyCache[keyBase + dimension]);
+            }
+            score = sum * p.scoreScale;
+        }
+        scores[keyIndex] = score;
+        localMaximum = max(localMaximum, scores[keyIndex]);
+    }
+    float maximum = simd_max(localMaximum);
+    float localSum = 0.0f;
+    for (uint keyIndex = lane; keyIndex < p.keyCount; keyIndex += 32) {
+        float probability = exp(scores[keyIndex] - maximum);
+        scores[keyIndex] = probability;
+        localSum += scores[keyIndex];
+    }
+    float inverseSum = 1.0f / simd_sum(localSum);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint dimension = lane; dimension < dimensionCount; dimension += 32) {
+        float result = 0.0f;
+        for (uint keyIndex = 0; keyIndex < p.keyCount; ++keyIndex) {
+            uint valueBase = (keyIndex * p.keyValueHeads + keyValueHead) * dimensionCount;
+            result += scores[keyIndex] * inverseSum * float(valueCache[valueBase + dimension]);
+        }
+        output[queryBase + dimension] = bfloat(result);
+    }
+}
+
 // ViT block MLP activation: gelu_pytorch_tanh.
 kernel void wevis_gelu_tanh_bf16(
     device const bfloat *input [[buffer(0)]],
@@ -189,5 +274,78 @@ kernel void wevis_bf16_lm_head_f32(
     float total = simd_sum(sum);
     if (lane == 0u) {
         logits[size_t(row) * p.columns + col] = total;
+    }
+}
+
+// Full-vocabulary log-softmax partition of every FP32 logits row, in one reduction per row:
+// logits [p.rows, p.columns] FP32 -> partition [p.rows] FP32, the exact layout
+// wevis_bf16_lm_head_f32 produces. partition[row] is logsumexp over the WHOLE row, so
+// logits[row, t] - partition[row] is that token's raw log probability with no subset, threshold or
+// top-k truncation anywhere in the partition.
+//
+// One threadgroup of eight 32-lane SIMD groups per row. Each lane accumulates a strided
+// portion of the full vocabulary with compensated FP32 summation. The owning Makefile uses
+// safe math, precise FP32 functions and contract-off. Reduction order and resulting error
+// remain subject to measurement on the actual device.
+kernel void wevis_row_logsumexp_f32(
+    device const float *logits [[buffer(0)]],
+    device float *partition [[buffer(1)]],
+    constant LinearParameters &p [[buffer(2)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint threadIndex [[thread_index_in_threadgroup]],
+    uint simdgroupIndex [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint threadCount = 256;
+    constexpr uint simdgroupCount = threadCount / 32;
+    threadgroup float shared[simdgroupCount];
+    threadgroup uint invalid[simdgroupCount];
+    uint row = group.x;
+    if (row >= p.rows) return;
+    device const float *source = logits + size_t(row) * p.columns;
+
+    float localMaximum = -INFINITY;
+    uint localNonfinite = 0u;
+    for (uint column = threadIndex; column < p.columns; column += threadCount) {
+        const float value = source[column];
+        localNonfinite |= isfinite(value) ? 0u : 1u;
+        localMaximum = max(localMaximum, value);
+    }
+    float groupMaximum = simd_max(localMaximum);
+    uint groupNonfinite = simd_max(localNonfinite);
+    if (lane == 0u) {
+        shared[simdgroupIndex] = groupMaximum;
+        invalid[simdgroupIndex] = groupNonfinite;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float maximum = shared[0];
+    uint anyNonfinite = 0u;
+    for (uint index = 0u; index < simdgroupCount; ++index) {
+        maximum = max(maximum, shared[index]);
+        anyNonfinite |= invalid[index];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Uniform branch across the threadgroup. No invalid vocabulary row may yield
+    // finite-looking conditional probabilities, including non-selected logits.
+    if (anyNonfinite != 0u) {
+        if (threadIndex == 0u) partition[row] = as_type<float>(0x7fc00000u);
+        return;
+    }
+
+    float sum = 0.0f;
+    float compensation = 0.0f;
+    for (uint column = threadIndex; column < p.columns; column += threadCount) {
+        float term = exp(source[column] - maximum) - compensation;
+        float next = sum + term;
+        compensation = (next - sum) - term;
+        sum = next;
+    }
+    float groupSum = simd_sum(sum);
+    if (lane == 0u) shared[simdgroupIndex] = groupSum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (threadIndex == 0u) {
+        float total = 0.0f;
+        for (uint index = 0u; index < simdgroupCount; ++index) total += shared[index];
+        partition[row] = maximum + log(total);
     }
 }

@@ -149,7 +149,7 @@ final class WevisResident: @unchecked Sendable {
         }
         let primitive: String?
         if let raw = request["primitive"] {
-            guard let name = raw as? String, ["presence", "box_score", "matte"].contains(name) else {
+            guard let name = raw as? String, ["presence", "box_score", "box_likelihood", "matte"].contains(name) else {
                 throw WevisError("invalid_request", "Unknown primitive")
             }
             guard !select.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -166,6 +166,12 @@ final class WevisResident: @unchecked Sendable {
                     throw WevisError("invalid_request", "matte needs a box and takes no candidate_boxes")
                 }
                 _ = try wevisBox(box, width: width, height: height)
+            case "box_likelihood":
+                guard request["box"] == nil, let values = request["candidate_boxes"] as? [Any], !values.isEmpty,
+                      values.count <= Int(Int32.max) else {
+                    throw WevisError("invalid_request", "box_likelihood needs candidate_boxes without a reference box")
+                }
+                for candidate in values { _ = try wevisBox(candidate, width: width, height: height) }
             default:
                 guard let box = request["box"], let values = request["candidate_boxes"] as? [Any], !values.isEmpty,
                       values.count <= Int(Int32.max) else {
@@ -183,7 +189,7 @@ final class WevisResident: @unchecked Sendable {
         if let raw = request["max_pixels"] { _ = try wevisInteger(raw, name: "max_pixels") }
         if let raw = request["max_new_tokens"] { _ = try wevisInteger(raw, name: "max_new_tokens") }
         if let raw = request["exempt_coord_penalty"] { _ = try wevisBool(raw, name: "exempt_coord_penalty") }
-        let promptTask = primitive.map { $0 == "presence" ? "referring" : "matting" } ?? task
+        let promptTask = primitive.map { ["presence", "box_likelihood"].contains($0) ? "referring" : "matting" } ?? task
         let prompt = try wevisPrompt(task: promptTask, select: select, boxes: referenceBoxes, width: width, height: height)
         return Prepared(data: data, width: width, height: height, imageSHA: imageSHA,
                         task: task, select: select, referenceBoxes: referenceBoxes, prompt: prompt)
@@ -322,7 +328,7 @@ final class WevisResident: @unchecked Sendable {
                                   imageSHA: String, select: String, suffix: [Int32], maxPixels: Int32,
                                   sess: OpaquePointer, tok: TextBPETokenizer, snap: WevisReference.Loaded,
                                   start: ContinuousClock.Instant) throws -> [String: Any] {
-        guard ["presence", "box_score", "matte"].contains(name) else { throw WevisError("invalid_request", "Unknown primitive") }
+        guard ["presence", "box_score", "box_likelihood", "matte"].contains(name) else { throw WevisError("invalid_request", "Unknown primitive") }
         let labels = try tok.encode(select).map(Int32.init)
         let minPixels = snap.generation.min_pixels
         var error = [CChar](repeating: 0, count: 2048)
@@ -377,6 +383,53 @@ final class WevisResident: @unchecked Sendable {
             result = ["alpha_base64": png.base64EncodedString(), "box": box, "alpha_width": Int(p.width),
                       "alpha_height": Int(p.height), "decoder_execution": "Accelerate-FP32-CPU", "decoder_ms": p.decoder_ms]
             info = vision(p.prefix); forwardMS = p.vlm_forward_ms
+        case "box_likelihood":
+            guard let rawCandidates = request["candidate_boxes"] as? [Any], !rawCandidates.isEmpty,
+                  rawCandidates.count <= Int(Int32.max) else {
+                throw WevisError("invalid_request", "box_likelihood needs candidate_boxes")
+            }
+            let candidates = try rawCandidates.map { try wevisBox($0, width: width, height: height) }
+            let coords = candidates.flatMap { $0.enumerated().map { Float($0.element / Double($0.offset % 2 == 0 ? width : height)) } }
+            var p = wevis_candidate_likelihood_result()
+            let ok = data.withUnsafeBytes { bytes in
+                prefixTokens.withUnsafeBufferPointer { prefix in
+                    suffix.withUnsafeBufferPointer { suffix in
+                        labels.withUnsafeBufferPointer { labels in
+                            coords.withUnsafeBufferPointer { boxes in
+                                wevis_session_score_candidate_likelihood(sess,
+                                    bytes.bindMemory(to: UInt8.self).baseAddress, data.count,
+                                    prefix.baseAddress, prefix.count, suffix.baseAddress, suffix.count,
+                                    labels.baseAddress, labels.count, boxes.baseAddress, Int32(candidates.count),
+                                    minPixels, maxPixels, &p, &error, error.count)
+                            }
+                        }
+                    }
+                }
+            }
+            guard ok else { throw WevisError("runtime", wevisErrorText(error)) }
+            defer { wevis_free_candidate_likelihood_result(&p) }
+            let count = Int(p.n_candidates), corners = Int(p.corner_count)
+            guard count == candidates.count, corners == 16, count <= Int.max / corners,
+                  let joint = p.joint_log_probabilities, let nearest = p.nearest_bin_log_probabilities,
+                  let tokens = p.nearest_bin_tokens, let terms = p.nearest_bin_token_log_probs,
+                  let weights = p.corner_weights, let choice = p.choice_probabilities else {
+                throw WevisError("runtime", "Native box likelihood returned inconsistent arrays")
+            }
+            let tokenValues = Array(UnsafeBufferPointer(start: tokens, count: count * 4))
+            let termValues = Array(UnsafeBufferPointer(start: terms, count: count * 4))
+            let weightValues = Array(UnsafeBufferPointer(start: weights, count: count * corners))
+            result = ["candidate_boxes": candidates, "best_index": Int(p.best_index),
+                      "joint_log_probabilities": Array(UnsafeBufferPointer(start: joint, count: count)),
+                      "nearest_bin_log_probabilities": Array(UnsafeBufferPointer(start: nearest, count: count)),
+                      "nearest_bin_token_ids": (0..<count).map { Array(tokenValues[($0 * 4)..<($0 * 4 + 4)]) },
+                      "nearest_bin_token_log_probabilities": (0..<count).map { Array(termValues[($0 * 4)..<($0 * 4 + 4)]) },
+                      "corner_weights": (0..<count).map { Array(weightValues[($0 * corners)..<($0 * corners + corners)]) },
+                      "choice_probabilities": Array(UnsafeBufferPointer(start: choice, count: count)),
+                      "choice_log_normalizer": p.choice_log_normalizer,
+                      "tree_rows": Int(p.tree_rows), "head_rows": Int(p.head_rows),
+                      "score_semantics": "joint_coordinate_log_probability_interpolated_over_16_bin_corners",
+                      "choice_semantics": "normalized_only_over_supplied_candidates"]
+            info = vision(p.prefix); forwardMS = p.forward_ms
         default:
             guard let rawReference = request["box"], let raws = request["candidate_boxes"] as? [Any], !raws.isEmpty,
                   snap.decoderURL != nil else {

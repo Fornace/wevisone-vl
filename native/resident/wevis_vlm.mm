@@ -217,6 +217,24 @@ struct TextMropeParameters {
     uint32_t reserved;
 };
 
+// Mirrors WeVisTreeAttentionParameters in wevis_kernels.metal exactly: the kernel reads this
+// layout as its constant argument, so a field added on one side only would reinterpret the other.
+struct WeVisTreeAttentionParameters {
+    uint32_t queryCount;
+    uint32_t keyCount;
+    uint32_t queryHeads;
+    uint32_t keyValueHeads;
+    uint32_t headDimension;
+    // Keys [0, sharedKeyCount) are the cached prefix and are visible to every query row; keys
+    // [sharedKeyCount, keyCount) are the suffix rows, and query row r owns suffix row r.
+    uint32_t sharedKeyCount;
+    uint32_t maskWords;
+    float scoreScale;
+    uint32_t reserved;
+};
+static_assert(sizeof(WeVisTreeAttentionParameters) == 36,
+              "WeVisTreeAttentionParameters must keep the metal kernel's constant layout");
+
 struct WeVisUnshuffleTapParameters {
     uint32_t gridH;
     uint32_t gridW;
@@ -724,6 +742,179 @@ int32_t coordinateBin(float value) {
     }
     const long bin = static_cast<long>(std::nearbyint(static_cast<double>(value) * 1000.0));
     return static_cast<int32_t>(std::min<long>(1000, std::max<long>(0, bin)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Near-bin coordinate lattice for the generative candidate likelihood
+// (trainer/wevis/jev_primitives.py: _neighbour_bins, build_30node_box_lattice_tree,
+// score_box_lattice_tree).
+//
+// A normalized coordinate lies between two integer bins: low = floor(value * 1000) clamped into
+// 0...1000, then high = min(1000, low + 1), with the high bin carrying weight
+// w = value * 1000 - low clamped into [0, 1]. Four coordinates therefore span 16 corners and a
+// corner's weight is the product of its per-coordinate (1 - w) or w. Corner `corner` picks the
+// high bin of depth d exactly when bit (3 - d) of `corner` is set, which is the reference's
+// node_index(corner, depth) = offset[depth] + (corner >> (3 - depth)).
+//
+// Only depths 0, 1 and 2 need a row of their own: the row that predicts the coordinate token at
+// depth d is the row of the depth d - 1 node, so the four coordinate tokens are read from the
+// `<box>` head row and the three scored depths. The reference's depth-3 leaves carry only the
+// fourth token's interpolation weight; that token's log probability is read from the depth-2 row.
+constexpr int kLatticeDepths = 4;
+constexpr int kLatticeCorners = 16;
+constexpr int kScoredDepths = 3;
+constexpr int kLatticeLocals = 8; // depth 2 holds the most nodes of a scored depth
+
+struct NeighbourBins {
+    int32_t low[kLatticeDepths] = {0, 0, 0, 0};
+    int32_t high[kLatticeDepths] = {0, 0, 0, 0};
+    double weightHigh[kLatticeDepths] = {0.0, 0.0, 0.0, 0.0};
+};
+
+NeighbourBins neighbourBins(const float box01[4]) {
+    NeighbourBins bins;
+    for (int depth = 0; depth < kLatticeDepths; ++depth) {
+        const double value = static_cast<double>(box01[depth]);
+        if (!std::isfinite(value) || value < 0.0 || value > 1.0) {
+            fail("normalized coordinates must be finite and inside [0, 1]");
+        }
+        const double scaled = value * 1000.0;
+        const double floorValue = std::min(1000.0, std::max(0.0, std::floor(scaled)));
+        const int32_t low = static_cast<int32_t>(floorValue);
+        bins.low[depth] = low;
+        bins.high[depth] = std::min(1000, low + 1);
+        bins.weightHigh[depth] = std::min(1.0, std::max(0.0, scaled - floorValue));
+    }
+    return bins;
+}
+
+// The coordinate-token rows every candidate needs, ancestors before descendants, with a row shared
+// whenever two paths continue from the same row with the same token. Sharing is exact: a row's
+// hidden state is a function of that token and its ancestor path, and both are in the sharing key.
+struct CandidateLattice {
+    std::vector<int32_t> tokens;    // [treeRows] the row's own coordinate token
+    std::vector<int32_t> depths;    // [treeRows] depth of that token (0..2)
+    std::vector<int32_t> parents;   // [treeRows] parent row, -1 for the `<box>` head row
+    std::vector<int32_t> nodeIndex; // [candidates * kScoredDepths * kLatticeLocals], -1 unused
+    std::vector<NeighbourBins> bins; // [candidates]
+    std::vector<int> nearestCorner; // [candidates] the quantized box as one lattice corner
+
+    int32_t node(int candidate, int depth, int local) const {
+        return nodeIndex[(static_cast<size_t>(candidate) * kScoredDepths
+                          + static_cast<size_t>(depth))
+                             * kLatticeLocals
+                         + static_cast<size_t>(local)];
+    }
+};
+
+CandidateLattice buildCandidateLattice(
+    const std::vector<std::vector<float>> & candidateBoxes01) {
+    CandidateLattice lattice;
+    const size_t count = candidateBoxes01.size();
+    lattice.bins.resize(count);
+    lattice.nearestCorner.resize(count);
+    for (size_t candidate = 0; candidate < count; ++candidate) {
+        const std::vector<float> &box = candidateBoxes01[candidate];
+        if (box.size() != 4) fail("every candidate box needs four coordinates");
+        const NeighbourBins bins = neighbourBins(box.data());
+        lattice.bins[candidate] = bins;
+        // The quantized box, in the same token terms every other primitive teacher-forces:
+        // coordinateBin's round half to even. That bin is always one of this coordinate's two
+        // lattice bins (they coincide on bin 1000, where floor and high are the same and the high
+        // weight is zero), so the quantized box is a corner of the same lattice and needs no
+        // separate forward.
+        int corner = 0;
+        for (int depth = 0; depth < kLatticeDepths; ++depth) {
+            const int32_t rounded = coordinateBin(box[static_cast<size_t>(depth)]);
+            if (bins.high[depth] == bins.low[depth]) continue;
+            if (rounded != bins.high[depth] && rounded != bins.low[depth]) {
+                fail("internal candidate lattice bin is outside its own pair");
+            }
+            if (rounded == bins.high[depth]) corner |= 1 << (kLatticeDepths - 1 - depth);
+        }
+        lattice.nearestCorner[candidate] = corner;
+    }
+    lattice.nodeIndex.assign(count * kScoredDepths * kLatticeLocals, -1);
+
+    // Depth-major, so every parent is already in `tokens` before a child looks it up.
+    std::unordered_map<uint64_t, int32_t> shared;
+    for (int depth = 0; depth < kScoredDepths; ++depth) {
+        const int locals = 1 << (depth + 1);
+        for (size_t candidate = 0; candidate < count; ++candidate) {
+            const NeighbourBins &bins = lattice.bins[candidate];
+            for (int local = 0; local < locals; ++local) {
+                const bool highBit = (local & 1) != 0;
+                const int32_t bin = highBit ? bins.high[depth] : bins.low[depth];
+                const int32_t token = kCoordBaseToken + bin;
+                int32_t parent = -1;
+                if (depth > 0) {
+                    parent = lattice.node(static_cast<int>(candidate), depth - 1, local >> 1);
+                    if (parent < 0) fail("internal candidate lattice parent is missing");
+                }
+                // parent -1 (the <box> head row) maps to key component 0.
+                const uint64_t key = (static_cast<uint64_t>(parent + 1) << 32)
+                    | static_cast<uint64_t>(static_cast<uint32_t>(token));
+                const auto found = shared.find(key);
+                int32_t index = 0;
+                if (found == shared.end()) {
+                    index = static_cast<int32_t>(lattice.tokens.size());
+                    lattice.tokens.push_back(token);
+                    lattice.depths.push_back(depth);
+                    lattice.parents.push_back(parent);
+                    shared.emplace(key, index);
+                } else {
+                    index = found->second;
+                }
+                lattice.nodeIndex[(candidate * kScoredDepths + static_cast<size_t>(depth))
+                                      * kLatticeLocals
+                                  + static_cast<size_t>(local)] = index;
+            }
+        }
+    }
+    return lattice;
+}
+
+// Product of the per-coordinate weights this corner selects: (1 - w) for a low bin, w for a high
+// one. A corner on the lattice always has a positive weight; the reference skips the others.
+double latticeCornerWeight(const NeighbourBins &bins, int corner) {
+    double weight = 1.0;
+    for (int depth = 0; depth < kLatticeDepths; ++depth) {
+        const bool highBit = ((corner >> (kLatticeDepths - 1 - depth)) & 1) != 0;
+        weight *= highBit ? bins.weightHigh[depth] : 1.0 - bins.weightHigh[depth];
+    }
+    return weight;
+}
+
+// Ancestor mask for one forward: one uint32 word block per query row over the suffix rows
+// [0, headRows + treeRows). Head row j sees head rows 0..j; a tree row sees every head row, itself
+// and its own ancestors, and nothing else, so no candidate can read another candidate's rows.
+// The cached prefix is not in the mask: it is visible to every suffix row by construction.
+std::vector<uint32_t> buildCandidateMask(size_t headRows, const CandidateLattice &lattice,
+                                         int &maskWords) {
+    const size_t rows = headRows + lattice.tokens.size();
+    maskWords = static_cast<int>((rows + 31) / 32);
+    std::vector<uint32_t> mask(rows * static_cast<size_t>(maskWords), 0u);
+    const auto setBit = [&mask, maskWords](size_t row, size_t key) {
+        mask[row * static_cast<size_t>(maskWords) + (key >> 5)]
+            |= static_cast<uint32_t>(1) << (key & 31);
+    };
+    for (size_t row = 0; row < headRows; ++row) {
+        for (size_t key = 0; key <= row; ++key) setBit(row, key);
+    }
+    for (size_t node = 0; node < lattice.tokens.size(); ++node) {
+        const size_t row = headRows + node;
+        for (size_t key = 0; key < headRows; ++key) setBit(row, key);
+        setBit(row, row);
+        int32_t parent = lattice.parents[node];
+        while (parent >= 0) {
+            if (static_cast<size_t>(parent) >= node) {
+                fail("internal candidate lattice parent is not an ancestor");
+            }
+            setBit(row, headRows + static_cast<size_t>(parent));
+            parent = lattice.parents[static_cast<size_t>(parent)];
+        }
+    }
+    return mask;
 }
 
 // Distinct token ids already consumed, in first-seen order: the repetition penalty visits each
@@ -1373,6 +1564,32 @@ struct wevis::WeVisNativeRuntime::Impl {
                MTLSizeMake(queryRows, kLanguageHeads, 1), MTLSizeMake(32, 1, 1));
     }
 
+    // Same query/KV buffers and the same one-SIMD-group-per-(row, head) shape as
+    // causalAttention, but every query row carries its own ancestor mask over the suffix rows
+    // [sharedKeyCount, keyCount). See wevis_tree_gqa_attention_bf16.
+    void treeAttention(Phase &phase, id<MTLBuffer> query, id<MTLBuffer> keyCache,
+                       id<MTLBuffer> valueCache, id<MTLBuffer> output, uint32_t queryRows,
+                       uint32_t keyCount, uint32_t sharedKeyCount, id<MTLBuffer> rowMask,
+                       uint32_t maskWords) const {
+        WeVisTreeAttentionParameters parameters{queryRows,
+                                                keyCount,
+                                                static_cast<uint32_t>(kLanguageHeads),
+                                                static_cast<uint32_t>(kKeyValueHeads),
+                                                static_cast<uint32_t>(kLanguageHeadDimension),
+                                                sharedKeyCount,
+                                                maskWords,
+                                                kLanguageScoreScale,
+                                                0};
+        [phase.encoder setBuffer:query offset:0 atIndex:0];
+        [phase.encoder setBuffer:keyCache offset:0 atIndex:1];
+        [phase.encoder setBuffer:valueCache offset:0 atIndex:2];
+        [phase.encoder setBuffer:output offset:0 atIndex:3];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 4);
+        [phase.encoder setBuffer:rowMask offset:0 atIndex:5];
+        launch(phase, "wevis_tree_gqa_attention_bf16",
+               MTLSizeMake(queryRows, kLanguageHeads, 1), MTLSizeMake(32, 1, 1));
+    }
+
     void lmHead(Phase &phase, id<MTLBuffer> activation, id<MTLBuffer> logits, uint32_t rows,
                 uint32_t rowOffset) const {
         LinearParameters parameters{rows, static_cast<uint32_t>(kVocabulary),
@@ -1434,10 +1651,14 @@ struct wevis::WeVisNativeRuntime::Impl {
     // `deepstack` holds the three pre-merged vision features that enter the residual after
     // layers 0, 1 and 2 at the image pad rows; it is empty for suffix and decode rows, whose
     // sequence holds no image pads.
+    // `treeMask` (with its word count) selects the masked per-row attention used by the candidate
+    // lattice instead of the causal range: keys [0, start) are the shared prefix and stay visible
+    // to every row. The layer body is otherwise identical, so both paths hold the same numerics.
     id<MTLBuffer> runLayers(Phase &phase, LayerScratch &scratch, id<MTLBuffer> hidden, uint32_t rows,
                             uint32_t start, uint32_t keyCount, id<MTLBuffer> positions,
                             id<MTLBuffer> imageRows, uint32_t imageTokenCount,
-                            NSArray<id<MTLBuffer>> *deepstack) const {
+                            NSArray<id<MTLBuffer>> *deepstack, id<MTLBuffer> treeMask = nil,
+                            uint32_t treeMaskWords = 0) const {
         id<MTLBuffer> current = hidden;
         id<MTLBuffer> alternate = (hidden == scratch.a) ? scratch.b : scratch.a;
         for (int layer = 0; layer < kLanguageLayers; ++layer) {
@@ -1459,8 +1680,13 @@ struct wevis::WeVisNativeRuntime::Impl {
             ropeMrope(phase, scratch.keyNorm, scratch.keyRope, rows, kKeyValueHeads, positions);
             storeKeyValue(phase, scratch.keyRope, scratch.value, sessionKeys[layer],
                           sessionValues[layer], rows, start);
-            causalAttention(phase, scratch.queryRope, sessionKeys[layer], sessionValues[layer],
-                            scratch.attention, rows, keyCount, start);
+            if (treeMask != nil) {
+                treeAttention(phase, scratch.queryRope, sessionKeys[layer], sessionValues[layer],
+                              scratch.attention, rows, keyCount, start, treeMask, treeMaskWords);
+            } else {
+                causalAttention(phase, scratch.queryRope, sessionKeys[layer], sessionValues[layer],
+                                scratch.attention, rows, keyCount, start);
+            }
             linear(phase, root + "self_attn.o_proj.weight", scratch.attention, scratch.projected,
                    rows, kLanguageHidden, kLanguageHidden);
             add(phase, current, scratch.projected, alternate, rows * kLanguageHidden);
@@ -2065,11 +2291,100 @@ struct wevis::WeVisNativeRuntime::Impl {
         return run;
     }
 
+    // One forward over the candidate lattice: the `<ref>{label}</ref><box>` head rows followed by
+    // the coordinate-token tree, all of them attending to the cached prefix and only to their own
+    // ancestors. Every row is scored in this single pass; no head row and no other candidate's row
+    // is ever recomputed for a different candidate.
+    struct TreeRun {
+        id<MTLBuffer> hidden = nil;
+        uint32_t rows = 0;
+        uint32_t headRows = 0;
+        // [(rows - headRows + 1) * kVocabulary] FP32 raw logits, starting at the row that predicts
+        // the first coordinate token (the last head row), so logits row 0 is that head row and
+        // logits row 1 + t is tree row t.
+        id<MTLBuffer> logits = nil;
+        // [(rows - headRows + 1)] FP32 full-vocabulary log-softmax partition, one per projected
+        // logits row, reduced on the GPU in the same command buffer (wevis_row_logsumexp_f32).
+        // partition[row] = logsumexp(logits[row, 0 ... kVocabulary)).
+        id<MTLBuffer> partition = nil;
+        uint32_t projectedRows = 0;
+    };
+
+    TreeRun prefillTree(Phase &phase, LayerScratch &scratch, const WeVisImageCacheEntry &entry,
+                        const std::vector<int32_t> &tokens, uint32_t headRows,
+                        const std::vector<int32_t> &depths, id<MTLBuffer> rowMask,
+                        uint32_t maskWords) const {
+        const uint32_t rows = static_cast<uint32_t>(tokens.size());
+        if (rows == 0) fail("candidate lattice token list is empty");
+        if (headRows == 0 || headRows > rows) {
+            fail("candidate lattice head row count is out of range");
+        }
+        if (depths.size() != static_cast<size_t>(rows - headRows)) {
+            fail("candidate lattice depth list does not match its tree row count");
+        }
+        const uint32_t start = static_cast<uint32_t>(entry.prefixTokens);
+        id<MTLBuffer> tokenBuffer = [device newBufferWithBytes:tokens.data()
+                                                        length:(NSUInteger)(tokens.size() * 4)
+                                                       options:MTLResourceStorageModeShared];
+        if (tokenBuffer == nil) fail("candidate lattice token buffer allocation failed");
+        id<MTLBuffer> positionBuffer = allocate(static_cast<size_t>(rows) * 3 * 4);
+        uint32_t *positions = static_cast<uint32_t *>(positionBuffer.contents);
+        for (uint32_t row = 0; row < rows; ++row) {
+            // Position follows the path, not the row index: head row j occupies sequence position
+            // prefixNextPosition + j, and a tree node at depth d occupies prefixNextPosition +
+            // headRows + d. Siblings at one depth therefore share one position, which is what makes
+            // the tree a single joint conditional instead of a flat, longer sequence.
+            const uint32_t offset = row < headRows
+                ? row
+                : headRows + static_cast<uint32_t>(depths[row - headRows]);
+            const uint32_t position = static_cast<uint32_t>(
+                entry.prefixNextPosition + static_cast<int>(offset));
+            positions[row * 3] = position;
+            positions[row * 3 + 1] = position;
+            positions[row * 3 + 2] = position;
+        }
+        embedding(phase, tokenBuffer, scratch.a, rows);
+        TreeRun run;
+        run.rows = rows;
+        run.headRows = headRows;
+        run.hidden = runLayers(phase, scratch, scratch.a, rows, start, start + rows, positionBuffer,
+                               nil, 0, nil, rowMask, maskWords);
+        // The tree rows predict the next coordinate token and the last head row predicts the first
+        // one, so the projection starts at that head row and covers every tree row.
+        const uint32_t projectedRows = rows - headRows + 1;
+        run.projectedRows = projectedRows;
+        id<MTLBuffer> normalized = allocate(static_cast<size_t>(rows) * kLanguageHidden * 2);
+        id<MTLBuffer> logits =
+            allocate(static_cast<size_t>(projectedRows) * kVocabulary * sizeof(float));
+        rmsNorm(phase, kNameLanguageNorm, run.hidden, 0, normalized, rows, kLanguageHidden,
+                kRmsEpsilon);
+        lmHead(phase, normalized, logits, projectedRows, headRows - 1);
+        // The full-vocabulary log-softmax partition of each projected row, reduced on the GPU in
+        // this same command buffer: the host never scans a vocabulary row, and the reduction's GPU
+        // time is part of the phase that finish() reports.
+        id<MTLBuffer> partition = allocate(static_cast<size_t>(projectedRows) * sizeof(float));
+        LinearParameters reduction{projectedRows, static_cast<uint32_t>(kVocabulary), 0, 0};
+        [phase.encoder setBuffer:logits offset:0 atIndex:0];
+        [phase.encoder setBuffer:partition offset:0 atIndex:1];
+        bindConstant(phase.encoder, &reduction, sizeof(reduction), 2);
+        constexpr NSUInteger reductionThreads = 256;
+        id<MTLComputePipelineState> reductionPipeline = pipeline("wevis_row_logsumexp_f32");
+        if (reductionPipeline.threadExecutionWidth != 32
+            || reductionPipeline.maxTotalThreadsPerThreadgroup < reductionThreads) {
+            fail("candidate logsumexp requires eight 32-lane SIMD groups per threadgroup");
+        }
+        [phase.encoder setComputePipelineState:reductionPipeline];
+        [phase.encoder dispatchThreadgroups:MTLSizeMake(projectedRows, 1, 1)
+                       threadsPerThreadgroup:MTLSizeMake(reductionThreads, 1, 1)];
+        run.logits = logits;
+        run.partition = partition;
+        return run;
+    }
+
     struct DecodeRun {
         id<MTLBuffer> hidden = nil;
         std::vector<uint32_t> objectRows;
     };
-
     DecodeRun decodeStep(Phase &phase, LayerScratch &scratch, const WeVisImageCacheEntry &entry,
                          int32_t token, uint32_t row, id<MTLBuffer> normalized,
                          id<MTLBuffer> logits) const {
@@ -2767,6 +3082,307 @@ bool wevis::WeVisNativeRuntime::matte_one_forward(
             alphaFromMaskLogits(out.decoder_out.mask_logits.data(), out.decoder_out.width,
                                 out.decoder_out.height, entry.sourceWidth, entry.sourceHeight,
                                 out.alpha_u8);
+            out.total_ms = millisecondsSince(totalStart);
+            return true;
+        } catch (const std::exception &failure) {
+            error = failure.what();
+            return false;
+        }
+    }
+}
+
+bool wevis::WeVisNativeRuntime::score_candidate_likelihood_one_forward(
+    const uint8_t *image_bytes, size_t image_len,
+    const std::vector<int32_t> &system_and_vision_start_tokens,
+    const std::vector<int32_t> &vision_end_and_task_tokens,
+    const std::vector<int32_t> &label_tokens,
+    const std::vector<std::vector<float>> &candidate_boxes01, int min_pixels, int max_pixels,
+    CandidateLikelihoodOutput &out, std::string &error) {
+    // Exact generative likelihood of each candidate box in ONE forward over one shared prefix.
+    //
+    // The answer the model actually gives for a box is `<ref>{label}</ref><box>` followed by four
+    // coordinate tokens, so a box's joint conditional log probability is the sum of the four token
+    // log probabilities along that path. Adding a candidate therefore only appends a path: the
+    // prefix, the head and every other candidate's path stay untouched. The whole set is one tree:
+    // the head rows form a causal chain and each candidate contributes three scored depths of
+    // coordinate tokens, with rows shared whenever two paths agree on both their parent row and
+    // their token. One masked attention dispatch per layer replaces the causal one
+    // (wevis_tree_gqa_attention_bf16): a row sees the cached prefix plus its own ancestors only, so
+    // candidates cannot read each other and the result is what separate forwards would produce,
+    // without a repeated prefix prefill.
+    //
+    // Deliberately not applied: the repetition penalty (raw logits), any temperature, any
+    // threshold, and any signal derived from the candidate's own mask. The number reported is the
+    // model's own generative probability of that box for this label and image.
+    @autoreleasepool {
+        try {
+            if (impl_ == nullptr || !impl_->loaded) fail("runtime is not loaded");
+            if (system_and_vision_start_tokens.empty()) {
+                fail("system_and_vision_start tokens are empty");
+            }
+            if (vision_end_and_task_tokens.empty()) {
+                fail("vision_end_and_task tokens are empty");
+            }
+            if (candidate_boxes01.empty()) fail("candidate_boxes01 is empty");
+            out = CandidateLikelihoodOutput();
+            const Clock::time_point totalStart = Clock::now();
+
+            for (size_t candidate = 0; candidate < candidate_boxes01.size(); ++candidate) {
+                const std::vector<float> &box = candidate_boxes01[candidate];
+                if (box.size() != 4) {
+                    fail("candidate " + std::to_string(candidate) + " needs four coordinates");
+                }
+                for (int index = 0; index < 4; ++index) {
+                    if (!std::isfinite(box[static_cast<size_t>(index)])
+                        || box[static_cast<size_t>(index)] < 0.0f
+                        || box[static_cast<size_t>(index)] > 1.0f) {
+                        fail("candidate " + std::to_string(candidate)
+                             + " coordinates must be finite and inside [0, 1]");
+                    }
+                }
+                if (!(box[0] < box[2]) || !(box[1] < box[3])) {
+                    fail("candidate " + std::to_string(candidate)
+                         + " must satisfy x1 < x2 and y1 < y2");
+                }
+            }
+
+            CandidateLattice lattice = buildCandidateLattice(candidate_boxes01);
+
+            std::vector<int32_t> baseTokens;
+            Impl::stripLeadingVisionEnd(vision_end_and_task_tokens, baseTokens);
+            if (baseTokens.empty()) fail("vision_end_and_task tokens carry no task prompt");
+
+            // The head is conditioned on the actual task: the suffix is the task prompt and the
+            // assistant turn, then `<ref>{label}</ref><box>`. Dropping baseTokens here would score
+            // the answer against the image alone, so it is the first thing in the list and every
+            // derived quantity below (headRows, the path positions, the projected-row range) comes
+            // from this one token list.
+            std::vector<int32_t> tokens = baseTokens;
+            tokens.push_back(kRefToken);
+            tokens.insert(tokens.end(), label_tokens.begin(), label_tokens.end());
+            tokens.push_back(kRefEndToken);
+            tokens.push_back(kBoxToken);
+            const size_t headRows = tokens.size();
+            tokens.insert(tokens.end(), lattice.tokens.begin(), lattice.tokens.end());
+            const size_t rows = tokens.size();
+
+            int maskWords = 0;
+            const std::vector<uint32_t> mask = buildCandidateMask(headRows, lattice, maskWords);
+            if (static_cast<size_t>(maskWords) * 32 < rows - headRows) {
+                fail("internal candidate lattice mask is too short");
+            }
+
+            WeVisImageCacheEntry &entry = impl_->acquireImage(
+                image_bytes, image_len, min_pixels, max_pixels, system_and_vision_start_tokens,
+                out.prefix);
+            impl_->checkAttentionCapacity(entry, rows);
+            impl_->prepareSession(entry.prefixTokens + static_cast<int>(rows));
+            impl_->requireSessionCapacity(entry, rows);
+            impl_->loadPrefixFromEntry(entry);
+
+            Impl::LayerScratch scratch = impl_->allocateLayerScratch(static_cast<uint32_t>(rows));
+            id<MTLBuffer> maskBuffer = impl_->allocate(mask.size() * sizeof(uint32_t));
+            memcpy(maskBuffer.contents, mask.data(), mask.size() * sizeof(uint32_t));
+
+            impl_->throwIfCancelled("before candidate lattice prefill");
+            Impl::Phase phase = impl_->begin();
+            Impl::TreeRun run = impl_->prefillTree(phase, scratch, entry, tokens,
+                                                   static_cast<uint32_t>(headRows), lattice.depths,
+                                                   maskBuffer, static_cast<uint32_t>(maskWords));
+            out.forward_ms = impl_->finish(phase, "candidate lattice prefill");
+
+            // Raw logits, read through the shared-storage buffer the lm_head just wrote. Logits row
+            // 0 is the last head row (`<box>`, which predicts the first coordinate token) and
+            // logits row 1 + t is tree row t.
+            const int32_t treeRows = static_cast<int32_t>(lattice.tokens.size());
+            const int32_t logitsRows = treeRows + 1;
+            if (run.projectedRows != static_cast<uint32_t>(logitsRows)
+                || run.partition.length != static_cast<NSUInteger>(logitsRows) * sizeof(float)
+                || run.logits.length != static_cast<NSUInteger>(logitsRows) * kVocabulary * sizeof(float)) {
+                fail("candidate logits and partition dimensions do not match the lattice");
+            }
+            const float *logits = static_cast<const float *>(run.logits.contents);
+            // The full-vocabulary partition of each projected row was reduced on the GPU
+            // (wevis_row_logsumexp_f32) inside the phase that finish() already joined, so the host
+            // reads one value per row instead of scanning a vocabulary row twice on the CPU.
+            const float *partition = static_cast<const float *>(run.partition.contents);
+            impl_->throwIfCancelled("before candidate log probabilities");
+            std::vector<double> rowDenominator(static_cast<size_t>(logitsRows), 0.0);
+            for (int32_t row = 0; row < logitsRows; ++row) {
+                const float reduced = partition[static_cast<size_t>(row)];
+                if (!std::isfinite(reduced)) {
+                    fail("candidate softmax denominator is not finite at logits row "
+                         + std::to_string(row) + ": " + std::to_string(reduced));
+                }
+                rowDenominator[static_cast<size_t>(row)] = static_cast<double>(reduced);
+            }
+            // log P(token | context of logitsRow): the full-vocabulary log-softmax entry. Computed
+            // once per (row, token) and reused, because the lattice visits the same row for several
+            // corners. Each value is one scattered read of the requested (row, token) out of the
+            // shared logits buffer, so the host touches exactly the logits it scores and no
+            // vocabulary row is copied or walked here.
+            std::unordered_map<uint64_t, double> tokenLogProbabilities;
+            const auto logProbability = [&](int32_t logitsRow, int32_t token) {
+                if (logitsRow < 0 || logitsRow > treeRows) {
+                    fail("internal candidate logits row is out of range: "
+                         + std::to_string(logitsRow));
+                }
+                if (token < 0 || token >= kVocabulary) {
+                    fail("candidate coordinate token is outside the vocabulary: "
+                         + std::to_string(token));
+                }
+                const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(logitsRow)) << 32)
+                    | static_cast<uint64_t>(static_cast<uint32_t>(token));
+                const auto found = tokenLogProbabilities.find(key);
+                if (found != tokenLogProbabilities.end()) return found->second;
+                const double value =
+                    static_cast<double>(logits[static_cast<size_t>(logitsRow) * kVocabulary
+                                              + static_cast<size_t>(token)])
+                    - rowDenominator[static_cast<size_t>(logitsRow)];
+                if (!std::isfinite(value)) {
+                    fail("candidate coordinate-token log probability is not finite: "
+                         + std::to_string(value));
+                }
+                tokenLogProbabilities.emplace(key, value);
+                return value;
+            };
+
+            out.joint_log_probabilities.reserve(candidate_boxes01.size());
+            out.nearest_bin_log_probabilities.reserve(candidate_boxes01.size());
+            out.corner_weights.reserve(candidate_boxes01.size() * kLatticeCorners);
+            out.nearest_bin_tokens.reserve(candidate_boxes01.size() * kLatticeDepths);
+            out.nearest_bin_token_log_probs.reserve(candidate_boxes01.size() * kLatticeDepths);
+
+            for (size_t candidate = 0; candidate < candidate_boxes01.size(); ++candidate) {
+                impl_->throwIfCancelled("during candidate scoring");
+                const NeighbourBins &bins = lattice.bins[candidate];
+
+                // Near-bin interpolation over the 16 corners, exactly as
+                // score_box_lattice_tree does: log(w_corner) + the four-term path sum, combined
+                // with logsumexp. A corner off the lattice has weight 0 and contributes no term.
+                std::vector<double> terms;
+                terms.reserve(kLatticeCorners);
+                double totalWeight = 0.0;
+                for (int corner = 0; corner < kLatticeCorners; ++corner) {
+                    const double weight = latticeCornerWeight(bins, corner);
+                    out.corner_weights.push_back(weight);
+                    if (!(weight > 0.0)) continue;
+                    totalWeight += weight;
+                    double total = std::log(weight);
+                    for (int depth = 0; depth < kLatticeDepths; ++depth) {
+                        const bool highBit =
+                            ((corner >> (kLatticeDepths - 1 - depth)) & 1) != 0;
+                        const int32_t token =
+                            kCoordBaseToken + (highBit ? bins.high[depth] : bins.low[depth]);
+                        int32_t logitsRow = 0;
+                        if (depth > 0) {
+                            const int local = corner >> (kLatticeDepths - depth);
+                            const int32_t node =
+                                lattice.node(static_cast<int>(candidate), depth - 1, local);
+                            if (node < 0) fail("internal candidate lattice node is missing");
+                            logitsRow = 1 + node;
+                        }
+                        total += logProbability(logitsRow, token);
+                    }
+                    terms.push_back(total);
+                }
+                if (terms.empty()) {
+                    fail("candidate " + std::to_string(candidate)
+                         + " has no corner on the lattice");
+                }
+                if (!(std::fabs(totalWeight - 1.0) <= kProbabilitySlack)) {
+                    fail("candidate " + std::to_string(candidate)
+                         + " interpolation weights do not sum to one: "
+                         + std::to_string(totalWeight));
+                }
+                double maximum = -INFINITY;
+                for (double term : terms) maximum = std::max(maximum, term);
+                double sum = 0.0;
+                for (double term : terms) sum += std::exp(term - maximum);
+                if (!(sum > 0.0) || !std::isfinite(sum)) {
+                    fail("candidate " + std::to_string(candidate)
+                         + " corner sum is nonfinite or not positive");
+                }
+                const double joint = maximum + std::log(sum);
+                if (!std::isfinite(joint)) {
+                    fail("candidate " + std::to_string(candidate)
+                         + " joint log probability is not finite: " + std::to_string(joint));
+                }
+                out.joint_log_probabilities.push_back(joint);
+
+                // The quantized box: a single corner of the same lattice, scored as a plain
+                // four-token joint conditional with no interpolation weight. It is reported with
+                // its four tokens and its four raw terms so the sum is checkable and no
+                // interpolation can be mistaken for it.
+                const int nearestCorner = lattice.nearestCorner[candidate];
+                if (!(latticeCornerWeight(bins, nearestCorner) > 0.0)) {
+                    fail("candidate " + std::to_string(candidate)
+                         + " nearest bin is not on the lattice");
+                }
+                double nearest = 0.0;
+                for (int depth = 0; depth < kLatticeDepths; ++depth) {
+                    const bool highBit = ((nearestCorner >> (kLatticeDepths - 1 - depth)) & 1) != 0;
+                    const int32_t token =
+                        kCoordBaseToken + (highBit ? bins.high[depth] : bins.low[depth]);
+                    int32_t logitsRow = 0;
+                    if (depth > 0) {
+                        const int local = nearestCorner >> (kLatticeDepths - depth);
+                        const int32_t node =
+                            lattice.node(static_cast<int>(candidate), depth - 1, local);
+                        if (node < 0) fail("internal candidate lattice node is missing");
+                        logitsRow = 1 + node;
+                    }
+                    const double term = logProbability(logitsRow, token);
+                    out.nearest_bin_tokens.push_back(token);
+                    out.nearest_bin_token_log_probs.push_back(term);
+                    nearest += term;
+                }
+                if (!std::isfinite(nearest)) {
+                    fail("candidate " + std::to_string(candidate)
+                         + " quantized log probability is not finite: " + std::to_string(nearest));
+                }
+                out.nearest_bin_log_probabilities.push_back(nearest);
+            }
+
+            // Normalisation over the supplied candidate set only: a softmax of the same joint log
+            // probabilities, which preserves their order and adds no threshold.
+            double maximum = -INFINITY;
+            for (double value : out.joint_log_probabilities) maximum = std::max(maximum, value);
+            double sum = 0.0;
+            for (double value : out.joint_log_probabilities) sum += std::exp(value - maximum);
+            if (!(sum > 0.0) || !std::isfinite(sum)) {
+                fail("choice denominator is nonfinite or not positive: " + std::to_string(sum));
+            }
+            out.choice_log_normalizer = maximum + std::log(sum);
+            if (!std::isfinite(out.choice_log_normalizer)) {
+                fail("choice log normalizer is not finite");
+            }
+            out.choice_probabilities.reserve(out.joint_log_probabilities.size());
+            double choiceTotal = 0.0;
+            int best = 0;
+            for (size_t candidate = 0; candidate < out.joint_log_probabilities.size(); ++candidate) {
+                const double probability = std::exp(
+                    out.joint_log_probabilities[candidate] - out.choice_log_normalizer);
+                if (!std::isfinite(probability) || probability < 0.0
+                    || probability > 1.0 + kProbabilitySlack) {
+                    fail("candidate " + std::to_string(candidate)
+                         + " choice probability is outside [0, 1]: " + std::to_string(probability));
+                }
+                out.choice_probabilities.push_back(probability);
+                choiceTotal += probability;
+                if (out.joint_log_probabilities[candidate]
+                    > out.joint_log_probabilities[static_cast<size_t>(best)]) {
+                    best = static_cast<int>(candidate);
+                }
+            }
+            if (!(std::fabs(choiceTotal - 1.0) <= 1e-9)) {
+                fail("choice probabilities do not sum to one: " + std::to_string(choiceTotal));
+            }
+            out.best_index = best;
+            out.candidate_count = static_cast<int>(candidate_boxes01.size());
+            out.tree_rows = treeRows;
+            out.head_rows = static_cast<int>(headRows);
+            out.corner_count = kLatticeCorners;
             out.total_ms = millisecondsSince(totalStart);
             return true;
         } catch (const std::exception &failure) {

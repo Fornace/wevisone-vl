@@ -55,12 +55,16 @@ Explicit `none`/`null` is distinct from malformed output.
 
 Task inputs match the released task prompts. All coordinates supplied in `reference_boxes`,
 `box`, and `candidate_boxes` are source pixels. OCR and visual prompting take no selector.
-`primitive: presence` exposes the unnormalized prefix-decomposition masses plus all 1001 x1
-probabilities; these are not calibrated semantic confidences. `primitive: matte` teacher-forces
-an explicit box through the consumed `<OBJ>` state. `primitive: box_score` takes one explicit
-reference `box` and measures every candidate on that same decoded alpha; raw masses and mass
-shares are not model likelihoods. Whole generation and zero-generation masks never substitute
-SAM2/Mask2Alpha for the WeVis decoder.
+`primitive: presence` exposes the prefix-decomposition masses plus all 1001 x1 probabilities;
+these are not calibrated semantic confidences. `primitive: matte` teacher-forces an explicit
+box through the consumed `<OBJ>` state. `primitive: box_score` takes one explicit reference
+`box` and measures every candidate on that same decoded alpha; raw masses and mass shares are
+not model likelihoods. The separate `primitive: box_likelihood` accepts candidate boxes without
+a reference mask. One shared-prefix, ancestor-masked coordinate tree computes the model's
+full-vocabulary conditional log probabilities and near-bin interpolation; choice probabilities
+normalize only across the supplied candidate set. This tree path is source-built but numerically
+unmeasured. Whole generation and zero-generation masks never substitute SAM2/Mask2Alpha for the
+WeVis decoder.
 
 Normal service requests own the shared `/tmp/fornace-gpu.lock` flock while executing.
 `--external-gpu-lock` is only for a complete bounded run started by `gpu_lock_run`: the service
@@ -80,13 +84,20 @@ Artifacts: `~/works/artifacts/eugeny/l5-ground-20261104/resident-producer/`.
   exited 1. The absent school-bus generation returned explicit `none`, `found:false`.
 - At the 1960-token budget, the 1024-square label uses 1024 image tokens and changes its box
   to `[391,427,608,763]`. This is a changed configuration, not a matched parity comparison.
-- Actual presence readout missed lowercase `none` although generation emitted it. Source
-  now includes the tokenizer-bound single-token absence spellings; post-fix runtime pending.
+- Attempt 03 used the older binary with the corrected lowercase `none` readout. The retained
+  bottle response and bins match; warm socket was 1305.5 ms, native runtime 848.1 ms. Two
+  same-image presence calls ranked the label present and the bus absent; forwards were 159.3
+  and 147.4 ms. These decomposed masses are not calibrated accuracy.
+- Attempt 04 failed: the GPU-locked process exited 124 during cold-load cancellation and no
+  post-fix parity requests ran. An independent idle shutdown check found blocking `accept()`
+  did not wake on macOS listener shutdown; the producer now uses a nonblocking owned listener.
+  The retained real-image malformed-request path returns its `invalid_request` without waiting
+  for the GPU and an idle service exits with code 143. In-flight cancellation is still unverified.
 - Real-image teacher-forced WeVis decoder and shared-mask candidate scoring executed. Decoder
   took about 3.1 seconds on CPU. This is execution evidence, not matte quality or oracle parity.
 
-Not tested: repaired presence readout, general token/mask parity, complete cancellation and
-idle unload behavior, Imagineer app integration, or the trained Eugeny visual bridge.
+Not tested: post-bicubic/head64 apple parity, tree likelihood numerics, complete in-flight
+cancellation and idle unload, Imagineer app integration, or the trained Eugeny visual bridge.
 
 Historical 3.3-second legacy timing included 2.327 seconds of hashing, 0.467 seconds of load,
 0.172 seconds prefill and 0.146 seconds decode. Resident caching avoids repeated hash/load;

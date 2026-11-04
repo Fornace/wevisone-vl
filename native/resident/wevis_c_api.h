@@ -124,6 +124,62 @@ typedef struct {
     double total_ms;
 } wevis_matte_result;
 
+// Number of near-bin lattice corners the runtime scores per candidate, and the number of
+// coordinate tokens in one candidate box. Both are asserted on the returned vectors, not
+// tunables: a runtime that returns a different corner count fails the call.
+#define WEVIS_CANDIDATE_CORNER_COUNT 16
+#define WEVIS_CANDIDATE_COORD_TOKEN_COUNT 4
+
+// Exact generative likelihood of each supplied candidate box from ONE forward pass over one
+// shared `<ref>{label}</ref><box>` prefix. Nothing is generated and no sampling penalty is
+// applied: every value is copied from the runtime verbatim.
+//
+// Score definition, stated exactly (the ABI does not reinterpret it). A box is the four
+// coordinate tokens <x1><y1><x2><y2> that follow the teacher-forced head, so its joint
+// conditional log probability is
+//     log P(t1|h) + log P(t2|h,t1) + log P(t3|h,t1,t2) + log P(t4|h,t1,t2,t3)
+// with every term a full-vocabulary log-softmax of the row that predicts that token.
+//
+// - `joint_log_probabilities[i]` is that sum, interpolated over the near-bin lattice: each
+//   coordinate contributes a floor/high bin pair with weights (1-w, w) and the score is a
+//   logsumexp over the 16 corners of (log corner weight + the corner's four-term sum).
+// - `nearest_bin_log_probabilities[i]` is the same sum for the single quantized (nearest-bin)
+//   box, with no interpolation weight. `nearest_bin_tokens` and
+//   `nearest_bin_token_log_probs` publish its four tokens and four raw terms, which sum to it.
+// - `corner_weights` publishes the 16 interpolation weights actually used per candidate.
+// - `choice_probabilities[i]` is the softmax of `joint_log_probabilities` over the supplied
+//   candidates only, with `choice_log_normalizer` its log partition. It is a normalization of
+//   those scores, not a calibrated probability that a box is correct.
+//
+// These are natural logs and are not comparable across different labels, prefixes or images.
+// This translation unit neither recomputes nor adjusts any of them.
+typedef struct {
+    wevis_prefix_stats prefix;
+    int32_t n_candidates;
+    // [n_candidates] interpolated joint conditional log probability; higher is more likely for
+    // this prefix. Release every array with wevis_free_candidate_likelihood_result.
+    double * joint_log_probabilities;
+    // [n_candidates] the same joint log probability restricted to the quantized box.
+    double * nearest_bin_log_probabilities;
+    // [n_candidates * 4] the four coordinate token ids of that box, in x1,y1,x2,y2 order.
+    int32_t * nearest_bin_tokens;
+    // [n_candidates * 4] each of those tokens' raw log probability, in the same order; each
+    // group of four sums to nearest_bin_log_probabilities[i].
+    double * nearest_bin_token_log_probs;
+    // [n_candidates * corner_count] interpolation weights in corner order; each candidate's
+    // weights sum to one and a zero weight marks a corner off the lattice.
+    double * corner_weights;
+    // [n_candidates] choice probabilities, normalized over the supplied candidates only.
+    double * choice_probabilities;
+    double choice_log_normalizer;
+    int32_t best_index; // argmax of joint_log_probabilities; ties keep the lowest index
+    int32_t tree_rows;  // tree rows actually scored in the single forward
+    int32_t head_rows;  // head rows that precede them
+    int32_t corner_count; // WEVIS_CANDIDATE_CORNER_COUNT, the stride of corner_weights
+    double forward_ms;    // the single GPU command buffer (head + lattice), GPU time
+    double total_ms;      // wall clock for the call, host work included
+} wevis_candidate_likelihood_result;
+
 wevis_cancel_token * wevis_cancel_create(void);
 void wevis_cancel_request(wevis_cancel_token * token);
 bool wevis_cancel_is_requested(const wevis_cancel_token * token);
@@ -276,6 +332,38 @@ bool wevis_session_matte_one_forward(
 );
 
 void wevis_free_matte_result(wevis_matte_result * result);
+
+// Score each candidate box by its exact generative likelihood under one shared prefix.
+//
+// `candidate_boxes01` is [n_candidates * 4] normalized [x1, y1, x2, y2] in [0, 1] with
+// x1 < x2 and y1 < y2, plus a positive `n_candidates`. Candidates are not conditioned on any
+// reference box and no mask is involved. A null array with a positive count, a non-finite or
+// out-of-range coordinate, an unordered box, a non-positive count, or a count whose 4x and 16x
+// element totals overflow fail the call with a message.
+//
+// Cancellation follows the session binding: a requested flag abandons the call with an error
+// that begins with "cancelled" and publishes no result. The returned struct owns six arrays and
+// must be released with wevis_free_candidate_likelihood_result before reuse.
+bool wevis_session_score_candidate_likelihood(
+    wevis_session * session,
+    const uint8_t * image_bytes,
+    size_t image_len,
+    const int32_t * sys_vis_start_tokens,
+    size_t n_sys_vis_start,
+    const int32_t * vis_end_task_tokens,
+    size_t n_vis_end_task,
+    const int32_t * label_tokens,
+    size_t n_label_tokens,
+    const float * candidate_boxes01, // [n_candidates * 4]
+    int32_t n_candidates,
+    int32_t min_pixels,
+    int32_t max_pixels,
+    wevis_candidate_likelihood_result * out_result,
+    char * error_buf,
+    size_t error_cap
+);
+
+void wevis_free_candidate_likelihood_result(wevis_candidate_likelihood_result * result);
 
 #ifdef __cplusplus
 }
