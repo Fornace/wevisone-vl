@@ -738,10 +738,14 @@ struct SeenTokens {
 // Ties keep the lowest id, which is torch.argmax's rule.
 int32_t sampleGreedy(float *logits, int vocabulary, const SeenTokens &seen, float penalty,
                      bool exemptCoordinates) {
+    for (int index = 0; index < vocabulary; ++index) {
+        if (!std::isfinite(logits[index])) fail("nonfinite raw generation logit at " + std::to_string(index));
+    }
     for (int32_t token : seen.order) {
         if (exemptCoordinates && token >= kCoordBaseToken && token <= kLastSpecialToken) continue;
         const float value = logits[token];
         logits[token] = value < 0.0f ? value * penalty : value / penalty;
+        if (!std::isfinite(logits[token])) fail("nonfinite penalized generation logit at " + std::to_string(token));
     }
     int32_t best = 0;
     float bestValue = logits[0];
@@ -757,6 +761,7 @@ int32_t sampleGreedy(float *logits, int vocabulary, const SeenTokens &seen, floa
 void softmaxRow(const float *logits, int vocabulary, std::vector<double> &probabilities) {
     double maximum = -INFINITY;
     for (int index = 0; index < vocabulary; ++index) {
+        if (!std::isfinite(logits[index])) fail("nonfinite primitive logit at " + std::to_string(index));
         if (logits[index] > maximum) maximum = static_cast<double>(logits[index]);
     }
     probabilities.assign(static_cast<size_t>(vocabulary), 0.0);
@@ -766,7 +771,7 @@ void softmaxRow(const float *logits, int vocabulary, std::vector<double> &probab
         probabilities[static_cast<size_t>(index)] = value;
         total += value;
     }
-    if (!(total > 0.0)) fail("softmax denominator is not positive");
+    if (!(total > 0.0) || !std::isfinite(total)) fail("softmax denominator is nonfinite or not positive");
     for (int index = 0; index < vocabulary; ++index) {
         probabilities[static_cast<size_t>(index)] /= total;
     }
@@ -831,6 +836,7 @@ void alphaFromMaskLogits(const float *logits, int canvasWidth, int canvasHeight,
     const size_t count = static_cast<size_t>(canvasWidth) * static_cast<size_t>(canvasHeight);
     std::vector<float> probability(count);
     for (size_t index = 0; index < count; ++index) {
+        if (!std::isfinite(logits[index])) fail("nonfinite decoder logit at " + std::to_string(index));
         probability[index] = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(logits[index]))));
     }
     std::vector<float> resized(static_cast<size_t>(width) * static_cast<size_t>(height));
