@@ -38,8 +38,8 @@
 // Cancellation: the caller binds a flag with set_cancellation_flag() and keeps it bound while it
 // owns the runtime. Every command buffer is checked before its commit (an uncommitted buffer is
 // released and runs nothing) and after its completion (the wait has already happened, so no GPU
-// work is ever abandoned), each decode iteration, and on both sides of the mask decoder. A
-// cancelled prefix is never inserted into the cache.
+// work is ever abandoned), each decode iteration, and between native mask-decoder operations.
+// A cancelled prefix is never inserted into the cache.
 //
 // Resource model: this engine is a classic tracked-resource Metal host. Shaders are compiled as
 // Metal 4.1 (see the Makefile) but every buffer is an MTLBuffer whose memory the CPU mmaps or
@@ -2450,7 +2450,8 @@ struct wevis::WeVisNativeRuntime::Impl {
         throwIfCancelled("before mask decoder");
         std::string decoderError;
         if (!decoder.forward(entry.rgbCanvas.data(), taps, entry.gridHeight, entry.gridWidth, tSeg,
-                             boxes01, numQueries, false, decoded, decoderError)) {
+                             boxes01, numQueries, false, cancellation, decoded, decoderError)) {
+            if (decoderError.rfind("cancelled", 0) == 0) fail(decoderError);
             fail("mask decoder: " + decoderError);
         }
         throwIfCancelled("after mask decoder");

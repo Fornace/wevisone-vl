@@ -224,7 +224,7 @@ final class WevisResident: @unchecked Sendable {
             guard let primitive = raw as? String else { throw WevisError("invalid_request", "primitive must be a string") }
             return try primitiveResult(primitive, request: request, data: data, width: width, height: height,
                                        imageSHA: imageSHA, select: select, suffix: suffix, maxPixels: maxPixels,
-                                       sess: sess, tok: tok, snap: snap, start: start)
+                                       sess: sess, tok: tok, snap: snap, start: start, cancellation: cancellation)
         }
         let needsMasks = task == "segmentation" || task == "matting"
         guard !needsMasks || snap.decoderURL != nil else { throw WevisError("unavailable", "This reference has no WeVis mask decoder") }
@@ -285,7 +285,9 @@ final class WevisResident: @unchecked Sendable {
                 wevis_session_decode_masks(sess, imageSHA, gen.min_pixels, maxPixels, Int32(width), Int32(height),
                     states, coords.baseAddress, Int32(ordered.count), &alpha, &fg, &soft, &decoderMS, &error, error.count)
             }
-            guard decoded, let alpha else { throw WevisError("decoder", wevisErrorText(error)) }
+            guard decoded, let alpha else {
+                throw WevisError(wevis_cancel_is_requested(cancellation) ? "cancelled" : "decoder", wevisErrorText(error))
+            }
             defer { wevis_free_bytes(alpha) }
             result["mattes"] = try ordered.enumerated().map { index, box -> [String: Any] in
                 let png = try wevisGrayPNG(Data(bytes: alpha.advanced(by: index * width * height), count: width * height), width: width, height: height)
@@ -327,7 +329,7 @@ final class WevisResident: @unchecked Sendable {
     private func primitiveResult(_ name: String, request: [String: Any], data: Data, width: Int, height: Int,
                                   imageSHA: String, select: String, suffix: [Int32], maxPixels: Int32,
                                   sess: OpaquePointer, tok: TextBPETokenizer, snap: WevisReference.Loaded,
-                                  start: ContinuousClock.Instant) throws -> [String: Any] {
+                                  start: ContinuousClock.Instant, cancellation: OpaquePointer) throws -> [String: Any] {
         guard ["presence", "box_score", "box_likelihood", "matte"].contains(name) else { throw WevisError("invalid_request", "Unknown primitive") }
         let labels = try tok.encode(select).map(Int32.init)
         let minPixels = snap.generation.min_pixels
@@ -350,7 +352,9 @@ final class WevisResident: @unchecked Sendable {
                     }
                 }
             }
-            guard ok else { throw WevisError("runtime", wevisErrorText(error)) }
+            guard ok else {
+                throw WevisError(wevis_cancel_is_requested(cancellation) ? "cancelled" : "runtime", wevisErrorText(error))
+            }
             let probs = withUnsafeBytes(of: p.x1_probs) { Array($0.bindMemory(to: Float.self)) }
             result = ["probability_semantics": "teacher_forced_label_prefix_decomposition_not_calibrated",
                       "p_present": p.p_present, "p_absent": p.p_absent, "residual_mass": p.residual_mass,
@@ -377,7 +381,9 @@ final class WevisResident: @unchecked Sendable {
                     }
                 }
             }
-            guard ok, let alpha = p.alpha_u8 else { throw WevisError("decoder", wevisErrorText(error)) }
+            guard ok, let alpha = p.alpha_u8 else {
+                throw WevisError(wevis_cancel_is_requested(cancellation) ? "cancelled" : "decoder", wevisErrorText(error))
+            }
             defer { wevis_free_matte_result(&p) }
             let png = try wevisGrayPNG(Data(bytes: alpha, count: Int(p.width) * Int(p.height)), width: Int(p.width), height: Int(p.height))
             result = ["alpha_base64": png.base64EncodedString(), "box": box, "alpha_width": Int(p.width),
@@ -406,7 +412,9 @@ final class WevisResident: @unchecked Sendable {
                     }
                 }
             }
-            guard ok else { throw WevisError("runtime", wevisErrorText(error)) }
+            guard ok else {
+                throw WevisError(wevis_cancel_is_requested(cancellation) ? "cancelled" : "runtime", wevisErrorText(error))
+            }
             defer { wevis_free_candidate_likelihood_result(&p) }
             let count = Int(p.n_candidates), corners = Int(p.corner_count)
             guard count == candidates.count, corners == 16, count <= Int.max / corners,
@@ -456,7 +464,9 @@ final class WevisResident: @unchecked Sendable {
                     }
                 }
             }
-            guard ok else { throw WevisError("decoder", wevisErrorText(error)) }
+            guard ok else {
+                throw WevisError(wevis_cancel_is_requested(cancellation) ? "cancelled" : "decoder", wevisErrorText(error))
+            }
             defer { wevis_free_box_score_result(&p) }
             result = ["reference_box": box, "candidate_boxes": candidates, "best_index": Int(p.best_index),
                       "mask_masses": Array(UnsafeBufferPointer(start: p.mask_masses, count: Int(p.n_candidates))),

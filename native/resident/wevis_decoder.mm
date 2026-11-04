@@ -77,6 +77,16 @@ std::string fmt(const char * f, A... a) {
     return std::string(buf);
 }
 
+// Cancellation probe for the decode path. Every call site sits on a mathematically safe boundary:
+// between two complete operations, or between independent slices of one element-wise pass. No
+// probe ever lands inside a running BLAS kernel, so a stopped decode leaves no operand that a
+// later stage could consume. The thrown text is the decoder's own error, prefixed exactly once.
+void check_cancelled(const std::atomic<bool> * cancellation, const char * stage) {
+    if (cancellation != nullptr && cancellation->load(std::memory_order_relaxed)) {
+        throw std::runtime_error(std::string("cancelled: mask decoder ") + stage);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // safetensors table.
 // ---------------------------------------------------------------------------
@@ -308,14 +318,23 @@ void add_bias_rows(Mat & m, const float * bias) {
     }
 }
 
-void gelu_inplace(float * p, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        const float x = p[i];
-        p[i] = 0.5f * x * (1.0f + erff(x * kInvSqrt2));
+// Element-wise, so a chunk boundary is a safe stop: each element keeps its own identical
+// expression and no partial reduction is ever left behind.
+void gelu_inplace(float * p, size_t n, const std::atomic<bool> * cancellation, const char * stage) {
+    constexpr size_t kChunk = 1u << 21;
+    for (size_t i = 0; i < n; i += kChunk) {
+        check_cancelled(cancellation, stage);
+        const size_t end = std::min(n, i + kChunk);
+        for (size_t j = i; j < end; ++j) {
+            const float x = p[j];
+            p[j] = 0.5f * x * (1.0f + erff(x * kInvSqrt2));
+        }
     }
 }
 
-void gelu(Mat & m) { gelu_inplace(m.v.data(), m.v.size()); }
+void gelu(Mat & m, const std::atomic<bool> * cancellation, const char * stage) {
+    gelu_inplace(m.v.data(), m.v.size(), cancellation, stage);
+}
 
 void sigmoid_into(const Mat & in, Mat & out) {
     out.reset(in.c, in.h, in.w);
@@ -344,11 +363,15 @@ int gn_groups(int channels, int requested) {
     return g;
 }
 
-void group_norm_inplace(Mat & m, const float * w, const float * b, int groups, float eps) {
+void group_norm_inplace(Mat & m, const float * w, const float * b, int groups, float eps,
+                        const std::atomic<bool> * cancellation, const char * stage) {
     const int gs = m.c / groups;
     const int p = m.plane();
     const double count = static_cast<double>(gs) * p;
     for (int g = 0; g < groups; ++g) {
+        // One group is one complete statistics reduction plus one affine pass, so the boundary
+        // between groups is where a stop can land without touching a group's own arithmetic.
+        check_cancelled(cancellation, stage);
         double sum = 0.0;
         double sumsq = 0.0;
         for (int c = g * gs; c < (g + 1) * gs; ++c) {
@@ -443,7 +466,8 @@ void conv1x1_stack(const std::vector<const Mat *> & blocks, int cout, const floa
 }
 
 void conv3x3_into(const Mat & in, const float * w, const float * bias, int stride, int cout,
-                  Mat & out, std::vector<float> & col) {
+                  Mat & out, std::vector<float> & col, const std::atomic<bool> * cancellation,
+                  const char * stage) {
     const int IH = in.h;
     const int IW = in.w;
     const int OH = (IH + 2 - 3) / stride + 1;
@@ -456,6 +480,9 @@ void conv3x3_into(const Mat & in, const float * w, const float * bias, int strid
     col.resize(static_cast<size_t>(K) * rb * OW);
     const int plane = OH * OW;
     for (int r0 = 0; r0 < OH; r0 += rb) {
+        // Each row batch is one im2col fill plus one gemm writing its own output rows, so the
+        // stop points sit between complete gemms and never inside one.
+        check_cancelled(cancellation, stage);
         const int rows = std::min(rb, OH - r0);
         const int N = rows * OW;
         for (int ci = 0; ci < in.c; ++ci) {
@@ -497,11 +524,13 @@ void conv3x3_into(const Mat & in, const float * w, const float * bias, int strid
     if (bias) add_bias(out, bias);
 }
 
-void depthwise3x3_into(const Mat & in, const float * w, Mat & out) {
+void depthwise3x3_into(const Mat & in, const float * w, Mat & out,
+                       const std::atomic<bool> * cancellation, const char * stage) {
     const int H = in.h;
     const int W = in.w;
     out.reset(in.c, H, W);
     for (int c = 0; c < in.c; ++c) {
+        check_cancelled(cancellation, stage);
         const float * s = in.ch(c);
         float * d = out.ch(c);
         const float * k = w + static_cast<size_t>(c) * 9;
@@ -526,12 +555,14 @@ void depthwise3x3_into(const Mat & in, const float * w, Mat & out) {
     }
 }
 
-void pixel_shuffle2x(const Mat & in, Mat & out) {
+void pixel_shuffle2x(const Mat & in, Mat & out, const std::atomic<bool> * cancellation,
+                     const char * stage) {
     const int C = in.c / 4;
     const int H = in.h;
     const int W = in.w;
     out.reset(C, 2 * H, 2 * W);
     for (int c = 0; c < C; ++c) {
+        check_cancelled(cancellation, stage);
         for (int i = 0; i < 2; ++i) {
             for (int j = 0; j < 2; ++j) {
                 const float * s = in.ch(c * 4 + i * 2 + j);
@@ -544,7 +575,8 @@ void pixel_shuffle2x(const Mat & in, Mat & out) {
     }
 }
 
-void resize_bilinear(const Mat & in, int oh, int ow, Mat & out) {
+void resize_bilinear(const Mat & in, int oh, int ow, Mat & out,
+                     const std::atomic<bool> * cancellation, const char * stage) {
     if (in.h == oh && in.w == ow) {
         out = in;
         return;
@@ -565,6 +597,7 @@ void resize_bilinear(const Mat & in, int oh, int ow, Mat & out) {
         lx[j] = r - static_cast<float>(i0);
     }
     for (int c = 0; c < in.c; ++c) {
+        check_cancelled(cancellation, stage);
         const float * s = in.ch(c);
         float * d = out.ch(c);
         for (int i = 0; i < oh; ++i) {
@@ -619,7 +652,8 @@ void adaptive_avg_pool(const Mat & in, int oh, int ow, Mat & out) {
 
 // ConvTranspose2d(C, C, kernel_size=4, stride=2, padding=1, bias=False).
 void conv_transpose4s2_into(const Mat & in, const float * w, Mat & out, std::vector<float> & ws,
-                            std::vector<float> & g) {
+                            std::vector<float> & g, const std::atomic<bool> * cancellation,
+                            const char * stage) {
     const int ic = in.c;
     const int oc = in.c;
     const int IH = in.h;
@@ -632,6 +666,8 @@ void conv_transpose4s2_into(const Mat & in, const float * w, Mat & out, std::vec
     g.resize(static_cast<size_t>(oc) * p);
     for (int kh = 0; kh < 4; ++kh) {
         for (int kw = 0; kw < 4; ++kw) {
+            // One (kh, kw) tap is one gemm plus its own scatter, so the taps are separable.
+            check_cancelled(cancellation, stage);
             for (int o = 0; o < oc; ++o) {
                 for (int i = 0; i < ic; ++i) {
                     ws[static_cast<size_t>(o) * ic + i] =
@@ -721,11 +757,16 @@ struct Params {
     const float * taps[kLevels] = {nullptr, nullptr, nullptr, nullptr};
     const float * t_seg = nullptr;
     const float * boxes01 = nullptr;
+    // The caller's bound-session flag. Every stage below polls it; null means "not cancellable".
+    const std::atomic<bool> * cancellation = nullptr;
 };
 
 struct Runner {
     const Table & T;
     const Params & in;
+
+    // Stop point for one complete stage, block or slice. The thrown text names that boundary.
+    void cancel(const char * stage) const { check_cancelled(in.cancellation, stage); }
 
     // Visual encoder ------------------------------------------------------
     void run_visual_encoder(Mat enc[kLevels]) {
@@ -735,6 +776,7 @@ struct Runner {
         Mat pos[kLevels];
         const float * level_embed = T.get("visual_encoder.level_embed", {kLevels, kHidden});
         for (int l = 0; l < kLevels; ++l) {
+            cancel("vision encoder input projection");
             Mat src;
             src.reset(kVisionDim, gh, gw);
             const float * tap = in.taps[l];
@@ -750,7 +792,8 @@ struct Runner {
             group_norm_inplace(proj[l],
                                T.get(fmt("visual_encoder.input_proj.%d.1.weight", l), {kHidden}),
                                T.get(fmt("visual_encoder.input_proj.%d.1.bias", l), {kHidden}),
-                               gn_groups(kHidden, kGnGroups), kGnEps);
+                               gn_groups(kHidden, kGnGroups), kGnEps, in.cancellation,
+                               "vision encoder input projection");
             sine_position(gh, gw, pos[l]);
             for (int c = 0; c < kHidden; ++c) {
                 float b = level_embed[static_cast<size_t>(l) * kHidden + c];
@@ -760,6 +803,7 @@ struct Runner {
         for (int layer = 0; layer < kEncoderLayers; ++layer) {
             Mat mixed[kLevels];
             for (int l = 0; l < kLevels; ++l) {
+                cancel("vision encoder depthwise");
                 Mat t;
                 t.reset(kHidden, gh, gw);
                 vDSP_vadd(proj[l].v.data(), 1, pos[l].v.data(), 1, t.v.data(), 1,
@@ -767,8 +811,8 @@ struct Runner {
                 Mat dw;
                 depthwise3x3_into(t,
                     T.get(fmt("visual_encoder.encoder.layers.%d.depthwise.weight", layer),
-                          {kHidden, 1, 3, 3}), dw);
-                gelu(dw);
+                          {kHidden, 1, 3, 3}), dw, in.cancellation, "vision encoder depthwise");
+                gelu(dw, in.cancellation, "vision encoder depthwise");
                 const float * pw = T.get(fmt("visual_encoder.encoder.layers.%d.pointwise.weight", layer),
                                          {kHidden, kHidden, 1, 1});
                 mixed[l].reset(kHidden, gh, gw);
@@ -776,6 +820,7 @@ struct Runner {
                         mixed[l].v.data(), gh * gw, 1.0f, 0.0f);
             }
             for (int l = 0; l < kLevels; ++l) {
+                cancel("vision encoder feed forward");
                 add_inplace(proj[l], mixed[l]);
                 layer_norm_channels_inplace(
                     proj[l],
@@ -789,7 +834,7 @@ struct Runner {
                              T.get(fmt("visual_encoder.encoder.layers.%d.linear1.bias", layer),
                                    {kFfn}),
                              h1, kFfn);
-                gelu(h1);
+                gelu(h1, in.cancellation, "vision encoder feed forward");
                 Mat h2;
                 conv1x1_into(h1,
                              T.get(fmt("visual_encoder.encoder.layers.%d.linear2.weight", layer),
@@ -812,6 +857,7 @@ struct Runner {
 
     // Query builder -------------------------------------------------------
     void run_query_builder(Mat & content, Mat & query_pos) {
+        cancel("query builder");
         const int Q = in.num_queries;
         content.reset(Q, 1, kHidden);
         gemm_nt(Q, kHidden, kLlmDim, in.t_seg, kLlmDim,
@@ -834,7 +880,7 @@ struct Runner {
                 T.get("query_builder.box_position.mlp.0.weight", {kHidden, kFourierDim}),
                 kFourierDim, h1.v.data(), kHidden);
         add_bias_rows(h1, T.get("query_builder.box_position.mlp.0.bias", {kHidden}));
-        gelu(h1);
+        gelu(h1, in.cancellation, "query builder");
         query_pos.reset(Q, 1, kHidden);
         gemm_nt(Q, kHidden, kHidden, h1.v.data(), kHidden,
                 T.get("query_builder.box_position.mlp.2.weight", {kHidden, kHidden}),
@@ -886,6 +932,7 @@ struct Runner {
         Mat cross;
         Mat ffn_h;
         for (int layer = 0; layer < kDecoderLayers; ++layer) {
+            cancel("transformer self attention");
             // Self attention: query/key from target + query_pos, value from target.
             vDSP_vadd(target.v.data(), 1, query_pos.v.data(), 1, qk.v.data(), 1,
                       static_cast<vDSP_Length>(target.n()));
@@ -956,6 +1003,7 @@ struct Runner {
                                     kLnEps);
 
             // Multi-scale deformable cross attention over the four ViT levels.
+            cancel("transformer cross attention");
             vDSP_vadd(target.v.data(), 1, query_pos.v.data(), 1, qk.v.data(), 1,
                       static_cast<vDSP_Length>(target.n()));
             value.reset(L, 1, kHidden);
@@ -1095,12 +1143,13 @@ struct Runner {
                                     T.get(fmt("transformer.layers.%d.norm2.bias", layer), {kHidden}),
                                     kLnEps);
 
+            cancel("transformer feed forward");
             ffn_h.reset(Q, 1, kFfn);
             gemm_nt(Q, kFfn, kHidden, target.v.data(), kHidden,
                     T.get(fmt("transformer.layers.%d.linear1.weight", layer), {kFfn, kHidden}),
                     kHidden, ffn_h.v.data(), kFfn);
             add_bias_rows(ffn_h, T.get(fmt("transformer.layers.%d.linear1.bias", layer), {kFfn}));
-            gelu(ffn_h);
+            gelu(ffn_h, in.cancellation, "transformer feed forward");
             Mat ffn_o;
             ffn_o.reset(Q, 1, kHidden);
             gemm_nt(Q, kHidden, kFfn, ffn_h.v.data(), kFfn,
@@ -1117,6 +1166,7 @@ struct Runner {
 
     // Pixel fusion --------------------------------------------------------
     void run_pixel_fusion(const Mat enc[kLevels], Mat & pixel_feature) {
+        cancel("pixel fusion fpn lateral");
         std::vector<float> col;
         Mat fused;
         conv1x1_into(enc[kLevels - 1],
@@ -1124,6 +1174,7 @@ struct Runner {
                            {kHidden, kHidden, 1, 1}),
                      nullptr, fused, kHidden);
         for (int l = kLevels - 2; l >= 0; --l) {
+            cancel("pixel fusion fpn output");
             const int oi = kLevels - 2 - l;
             Mat t;
             conv1x1_into(enc[l], T.get(fmt("pixel_fusion.fpn.lateral.%d.weight", l),
@@ -1132,29 +1183,36 @@ struct Runner {
             Mat o;
             conv3x3_into(fused, T.get(fmt("pixel_fusion.fpn.output.%d.0.weight", oi),
                                       {kHidden, kHidden, 3, 3}),
-                         nullptr, 1, kHidden, o, col);
+                         nullptr, 1, kHidden, o, col, in.cancellation,
+                         "pixel fusion fpn output");
             group_norm_inplace(o, T.get(fmt("pixel_fusion.fpn.output.%d.1.weight", oi), {kHidden}),
                                T.get(fmt("pixel_fusion.fpn.output.%d.1.bias", oi), {kHidden}),
-                               gn_groups(kHidden, kGnGroups), kGnEps);
-            gelu(o);
+                               gn_groups(kHidden, kGnGroups), kGnEps, in.cancellation,
+                               "pixel fusion fpn output");
+            gelu(o, in.cancellation, "pixel fusion fpn output");
             fused = std::move(o);
         }
 
+        cancel("pixel fusion upsample 0");
         Mat up;
         conv3x3_into(fused, T.get("pixel_fusion.upsample.0.conv.weight", {4 * kHidden, kHidden, 3, 3}),
-                     T.get("pixel_fusion.upsample.0.conv.bias", {4 * kHidden}), 1, 4 * kHidden, up, col);
+                     T.get("pixel_fusion.upsample.0.conv.bias", {4 * kHidden}), 1, 4 * kHidden, up, col,
+                     in.cancellation, "pixel fusion upsample 0");
         Mat shuf;
-        pixel_shuffle2x(up, shuf);
-        gelu(shuf);
+        pixel_shuffle2x(up, shuf, in.cancellation, "pixel fusion upsample 0");
+        fused.release();
+        gelu(shuf, in.cancellation, "pixel fusion upsample 0");
         up.release();
+        cancel("pixel fusion upsample 1");
         conv3x3_into(shuf,
                      T.get("pixel_fusion.upsample.1.conv.weight", {4 * kMaskDim, kHidden, 3, 3}),
                      T.get("pixel_fusion.upsample.1.conv.bias", {4 * kMaskDim}), 1, 4 * kMaskDim,
-                     up, col);
-        pixel_shuffle2x(up, shuf);
-        gelu(shuf);
+                     up, col, in.cancellation, "pixel fusion upsample 1");
+        pixel_shuffle2x(up, shuf, in.cancellation, "pixel fusion upsample 1");
+        gelu(shuf, in.cancellation, "pixel fusion upsample 1");
         up.release();
 
+        cancel("pixel fusion resize");
         const int target_h = kStem / 2;
         const int target_w = kStem / 2;
         Mat resized;
@@ -1168,7 +1226,8 @@ struct Runner {
                 shuf = std::move(pooled);
             }
             if (shuf.h != target_h || shuf.w != target_w) {
-                resize_bilinear(shuf, target_h, target_w, resized);
+                resize_bilinear(shuf, target_h, target_w, resized, in.cancellation,
+                                "pixel fusion resize");
             } else {
                 resized = shuf;
             }
@@ -1177,36 +1236,42 @@ struct Runner {
         }
         shuf.release();
 
+        cancel("pixel fusion smooth");
         Mat proj;
         conv1x1_into(resized, T.get("pixel_fusion.fpn_proj.weight", {kMaskDim, kMaskDim, 1, 1}),
                      nullptr, proj, kMaskDim);
         resized.release();
         group_norm_inplace(proj, T.get("pixel_fusion.smooth.0.weight", {kMaskDim}),
                            T.get("pixel_fusion.smooth.0.bias", {kMaskDim}),
-                           gn_groups(kMaskDim, kGnGroups), kGnEps);
-        gelu(proj);
+                           gn_groups(kMaskDim, kGnGroups), kGnEps, in.cancellation,
+                           "pixel fusion smooth");
+        gelu(proj, in.cancellation, "pixel fusion smooth");
         Mat smoothed;
         conv3x3_into(proj, T.get("pixel_fusion.smooth.2.weight", {kMaskDim, kMaskDim, 3, 3}),
-                     nullptr, 1, kMaskDim, smoothed, col);
+                     nullptr, 1, kMaskDim, smoothed, col, in.cancellation, "pixel fusion smooth");
         proj.release();
 
         // ResidualPixelShuffleStage: bilinear 2x base plus learned subpixel residual.
+        cancel("pixel fusion residual upsample");
         Mat base;
-        resize_bilinear(smoothed, smoothed.h * 2, smoothed.w * 2, base);
+        resize_bilinear(smoothed, smoothed.h * 2, smoothed.w * 2, base, in.cancellation,
+                        "pixel fusion residual upsample");
         Mat residual_conv;
         conv3x3_into(smoothed,
                      T.get("pixel_fusion.s2_upsample.conv.weight", {4 * kMaskDim, kMaskDim, 3, 3}),
                      T.get("pixel_fusion.s2_upsample.conv.bias", {4 * kMaskDim}), 1,
-                     4 * kMaskDim, residual_conv, col);
+                     4 * kMaskDim, residual_conv, col, in.cancellation,
+                     "pixel fusion residual upsample");
         smoothed.release();
         Mat residual;
-        pixel_shuffle2x(residual_conv, residual);
+        pixel_shuffle2x(residual_conv, residual, in.cancellation, "pixel fusion residual upsample");
         residual_conv.release();
         add_inplace(base, residual);
         residual.release();
         pixel_feature = std::move(base);
 
         // RGB stem followed by its channel projection.
+        cancel("pixel fusion rgb stem");
         Mat stem0;
         const float * image = in.image;
         Mat img;
@@ -1216,19 +1281,23 @@ struct Runner {
                         sizeof(float) * kImage * kImage);
         }
         conv3x3_into(img, T.get("pixel_fusion.cnn.net.0.weight", {128, 3, 3, 3}), nullptr, 2, 128,
-                     stem0, col);
+                     stem0, col, in.cancellation, "pixel fusion rgb stem");
         group_norm_inplace(stem0, T.get("pixel_fusion.cnn.net.1.weight", {128}),
                            T.get("pixel_fusion.cnn.net.1.bias", {128}),
-                           gn_groups(128, kGnGroups), kGnEps);
-        gelu(stem0);
+                           gn_groups(128, kGnGroups), kGnEps, in.cancellation,
+                           "pixel fusion rgb stem");
+        gelu(stem0, in.cancellation, "pixel fusion rgb stem");
+        cancel("pixel fusion rgb stem projection");
         Mat stem1;
         conv3x3_into(stem0, T.get("pixel_fusion.cnn.net.3.weight", {kMaskDim, 128, 3, 3}),
-                     nullptr, 1, kMaskDim, stem1, col);
+                     nullptr, 1, kMaskDim, stem1, col, in.cancellation,
+                     "pixel fusion rgb stem projection");
         stem0.release();
         group_norm_inplace(stem1, T.get("pixel_fusion.cnn.net.4.weight", {kMaskDim}),
                            T.get("pixel_fusion.cnn.net.4.bias", {kMaskDim}),
-                           gn_groups(kMaskDim, kGnGroups), kGnEps);
-        gelu(stem1);
+                           gn_groups(kMaskDim, kGnGroups), kGnEps, in.cancellation,
+                           "pixel fusion rgb stem projection");
+        gelu(stem1, in.cancellation, "pixel fusion rgb stem projection");
         Mat cnn_proj;
         conv1x1_into(stem1, T.get("pixel_fusion.cnn_proj.weight", {kMaskDim, kMaskDim, 1, 1}),
                      nullptr, cnn_proj, kMaskDim);
@@ -1239,6 +1308,7 @@ struct Runner {
 
     // Mask predictor ------------------------------------------------------
     void run_mask_predictor(const Mat & queries, const Mat & pixel_feature, Mat & coarse) {
+        cancel("mask predictor");
         const int Q = in.num_queries;
         Mat h1;
         h1.reset(Q, 1, kHidden);
@@ -1246,7 +1316,7 @@ struct Runner {
                 T.get("mask_predictor.kernel.0.weight", {kHidden, kHidden}), kHidden,
                 h1.v.data(), kHidden);
         add_bias_rows(h1, T.get("mask_predictor.kernel.0.bias", {kHidden}));
-        gelu(h1);
+        gelu(h1, in.cancellation, "mask predictor");
         Mat k;
         k.reset(Q, 1, kMaskDim + 1);
         gemm_nt(Q, kMaskDim + 1, kHidden, h1.v.data(), kHidden,
@@ -1270,6 +1340,7 @@ struct Runner {
     // Alpha cascade -------------------------------------------------------
     void run_cascade(const Mat & pixel_feature, const Mat & queries, const Mat & coarse,
                      float * s1_out, float * s2_out) {
+        cancel("cascade prelude");
         const int Q = in.num_queries;
         const int s2h = coarse.h;
         const int s2w = coarse.w;
@@ -1283,10 +1354,11 @@ struct Runner {
         auto project = [&](const std::string & prefix, const Mat & src) {
             Mat conv;
             conv3x3_into(src, T.get(prefix + ".0.weight", {kCascade, src.c, 3, 3}), nullptr, 1,
-                         kCascade, conv, col);
+                         kCascade, conv, col, in.cancellation, prefix.c_str());
             group_norm_inplace(conv, T.get(prefix + ".1.weight", {kCascade}),
-                               T.get(prefix + ".1.bias", {kCascade}), cg, kGnEps);
-            gelu(conv);
+                               T.get(prefix + ".1.bias", {kCascade}), cg, kGnEps, in.cancellation,
+                               prefix.c_str());
+            gelu(conv, in.cancellation, prefix.c_str());
             return conv;
         };
 
@@ -1297,20 +1369,21 @@ struct Runner {
                         sizeof(float) * kImage * kImage);
         }
 
+        cancel("cascade s4 prelude");
         Mat sem2 = project("highres_refine.semantic", pixel_feature);
         Mat sem4, sem1, rgb4, rgb2, rgb1;
-        resize_bilinear(sem2, s4h, s4w, sem4);
+        resize_bilinear(sem2, s4h, s4w, sem4, in.cancellation, "cascade s4 prelude");
         {
             Mat shrunk;
-            resize_bilinear(image, s4h, s4w, shrunk);
+            resize_bilinear(image, s4h, s4w, shrunk, in.cancellation, "cascade s4 prelude");
             rgb4 = project("highres_refine.rgb_s4", shrunk);
         }
         {
             Mat shrunk;
-            resize_bilinear(image, s2h, s2w, shrunk);
+            resize_bilinear(image, s2h, s2w, shrunk, in.cancellation, "cascade s2 prelude");
             rgb2 = project("highres_refine.rgb_s2", shrunk);
         }
-        resize_bilinear(sem2, kImage, kImage, sem1);
+        resize_bilinear(sem2, kImage, kImage, sem1, in.cancellation, "cascade s1 prelude");
         rgb1 = project("highres_refine.rgb_s1", image);
 
         const float * q4w = T.get("highres_refine.query_s4.weight", {2 * kCascade, kHidden});
@@ -1322,16 +1395,18 @@ struct Runner {
 
         Mat delta4, delta2, delta1, logits4, logits2, prev2, prev1, feat2, feat1, up42, up21;
         for (int q = 0; q < Q; ++q) {
+            cancel("cascade query");
             const float * query = queries.v.data() + static_cast<size_t>(q) * kHidden;
             const float * coarse_q = coarse.ch(q);
 
             // S/4
+            cancel("cascade s4");
             Mat coarse4;
             {
                 Mat c4;
                 c4.reset(1, s2h, s2w);
                 std::memcpy(c4.v.data(), coarse_q, sizeof(float) * static_cast<size_t>(s2h) * s2w);
-                resize_bilinear(c4, s4h, s4w, coarse4);
+                resize_bilinear(c4, s4h, s4w, coarse4, in.cancellation, "cascade s4");
             }
             Mat cs4 = project("highres_refine.coarse_s4", coarse4);
             Mat feat4;
@@ -1339,8 +1414,8 @@ struct Runner {
                           T.get("highres_refine.fuse_s4.weight", {kCascade, 3 * kCascade, 1, 1}),
                           3 * kCascade, nullptr, feat4);
             cs4.release();
-            apply_condition(feat4, query, q4w, q4b);
-            apply_blocks(feat4, "highres_refine.blocks_s4", cg, col);
+            apply_condition(feat4, query, q4w, q4b, "cascade s4 condition");
+            apply_blocks(feat4, "highres_refine.blocks_s4", cg, col, "cascade s4 blocks");
             delta4.reset(1, s4h, s4w);
             conv1x1_into(feat4, T.get("highres_refine.output_s4.weight", {1, kCascade, 1, 1}),
                          T.get("highres_refine.output_s4.bias", {1}), delta4, 1);
@@ -1351,7 +1426,8 @@ struct Runner {
             delta4.release();
 
             // S/2
-            resize_bilinear(logits4, s2h, s2w, prev2);
+            cancel("cascade s2");
+            resize_bilinear(logits4, s2h, s2w, prev2, in.cancellation, "cascade s2");
             Mat ps2;
             {
                 Mat sig;
@@ -1361,7 +1437,7 @@ struct Runner {
             Mat cs2 = project("highres_refine.coarse_s2", coarse_q_mat(coarse_q, s2h, s2w));
             conv_transpose4s2_into(feat4, T.get("highres_refine.up_s4_to_s2.weight",
                                                {kCascade, kCascade, 4, 4}),
-                                   up42, ws, gbuf);
+                                   up42, ws, gbuf, in.cancellation, "cascade s2 upsample");
             feat4.release();
             conv1x1_stack({&up42, &sem2, &rgb2, &cs2, &ps2}, kCascade,
                           T.get("highres_refine.fuse_s2.weight", {kCascade, 5 * kCascade, 1, 1}),
@@ -1369,8 +1445,8 @@ struct Runner {
             up42.release();
             cs2.release();
             ps2.release();
-            apply_condition(feat2, query, q2w, q2b);
-            apply_blocks(feat2, "highres_refine.blocks_s2", cg, col);
+            apply_condition(feat2, query, q2w, q2b, "cascade s2 condition");
+            apply_blocks(feat2, "highres_refine.blocks_s2", cg, col, "cascade s2 blocks");
             delta2.reset(1, s2h, s2w);
             conv1x1_into(feat2, T.get("highres_refine.output_s2.weight", {1, kCascade, 1, 1}),
                          T.get("highres_refine.output_s2.bias", {1}), delta2, 1);
@@ -1387,7 +1463,8 @@ struct Runner {
                         sizeof(float) * static_cast<size_t>(s2h) * s2w);
 
             // S/1
-            resize_bilinear(logits2, kImage, kImage, prev1);
+            cancel("cascade s1");
+            resize_bilinear(logits2, kImage, kImage, prev1, in.cancellation, "cascade s1");
             Mat ps1;
             {
                 Mat sig;
@@ -1396,15 +1473,15 @@ struct Runner {
             }
             conv_transpose4s2_into(feat2, T.get("highres_refine.up_s2_to_s1.weight",
                                                {kCascade, kCascade, 4, 4}),
-                                   up21, ws, gbuf);
+                                   up21, ws, gbuf, in.cancellation, "cascade s1 upsample");
             feat2.release();
             conv1x1_stack({&up21, &sem1, &rgb1, &ps1}, kCascade,
                           T.get("highres_refine.fuse_s1.weight", {kCascade, 4 * kCascade, 1, 1}),
                           4 * kCascade, nullptr, feat1);
             up21.release();
             ps1.release();
-            apply_condition(feat1, query, q1w, q1b);
-            apply_blocks(feat1, "highres_refine.blocks_s1", cg, col);
+            apply_condition(feat1, query, q1w, q1b, "cascade s1 condition");
+            apply_blocks(feat1, "highres_refine.blocks_s1", cg, col, "cascade s1 blocks");
             delta1.reset(1, kImage, kImage);
             conv1x1_into(feat1, T.get("highres_refine.output_s1.weight", {1, kCascade, 1, 1}),
                          T.get("highres_refine.output_s1.bias", {1}), delta1, 1);
@@ -1427,13 +1504,16 @@ struct Runner {
         return m;
     }
 
-    void apply_condition(Mat & feature, const float * query, const float * w, const float * b) {
+    void apply_condition(Mat & feature, const float * query, const float * w, const float * b,
+                         const char * stage) {
         float affine[2 * kCascade];
         cblas_sgemv(CblasRowMajor, CblasNoTrans, 2 * kCascade, kHidden, 1.0f, w, kHidden, query,
                     1, 0.0f, affine, 1);
         for (int i = 0; i < 2 * kCascade; ++i) affine[i] += b[i];
         const int p = feature.plane();
         for (int c = 0; c < kCascade; ++c) {
+            // One channel is one complete vDSP write over its own row of the map.
+            cancel(stage);
             const float scale = 1.0f + 0.1f * std::tanh(affine[c]);
             const float bias = 0.1f * affine[kCascade + c];
             float * row = feature.ch(c);
@@ -1442,28 +1522,30 @@ struct Runner {
     }
 
     void apply_blocks(Mat & feature, const std::string & prefix, int groups,
-                      std::vector<float> & col) {
+                      std::vector<float> & col, const char * stage) {
         for (int b = 0; b < kCascadeBlocks; ++b) {
+            // One residual block is two complete conv/norm/gelu legs and its own residual add.
+            cancel(stage);
             Mat t;
             t.reset(kCascade, feature.h, feature.w);
             std::memcpy(t.v.data(), feature.v.data(), sizeof(float) * feature.n());
             group_norm_inplace(t, T.get(fmt("%s.%d.net.0.weight", prefix.c_str(), b), {kCascade}),
                                T.get(fmt("%s.%d.net.0.bias", prefix.c_str(), b), {kCascade}),
-                               groups, kGnEps);
-            gelu(t);
+                               groups, kGnEps, in.cancellation, stage);
+            gelu(t, in.cancellation, stage);
             Mat c1;
             conv3x3_into(t, T.get(fmt("%s.%d.net.2.weight", prefix.c_str(), b),
                                   {kCascade, kCascade, 3, 3}),
-                         nullptr, 1, kCascade, c1, col);
+                         nullptr, 1, kCascade, c1, col, in.cancellation, stage);
             t.release();
             group_norm_inplace(c1, T.get(fmt("%s.%d.net.3.weight", prefix.c_str(), b), {kCascade}),
                                T.get(fmt("%s.%d.net.3.bias", prefix.c_str(), b), {kCascade}),
-                               groups, kGnEps);
-            gelu(c1);
+                               groups, kGnEps, in.cancellation, stage);
+            gelu(c1, in.cancellation, stage);
             Mat c2;
             conv3x3_into(c1, T.get(fmt("%s.%d.net.5.weight", prefix.c_str(), b),
                                    {kCascade, kCascade, 3, 3}),
-                         nullptr, 1, kCascade, c2, col);
+                         nullptr, 1, kCascade, c2, col, in.cancellation, stage);
             c1.release();
             add_inplace(feature, c2);
             c2.release();
@@ -1670,11 +1752,12 @@ bool WeVisMaskDecoder::forward(
     const float * boxes01,
     int num_queries,
     bool tap_channels_last,
+    const std::atomic<bool> * cancellation,
     DecoderOutput & out,
     std::string & error) const {
     const auto started = std::chrono::steady_clock::now();
     error.clear();
-    out.forward_ms = 0.0;
+    out = DecoderOutput();
     DecoderImpl * impl = static_cast<DecoderImpl *>(table_);
     if (mapped_base_ == nullptr || impl == nullptr) {
         error = "wevis_decoder: model is not loaded";
@@ -1700,16 +1783,26 @@ bool WeVisMaskDecoder::forward(
         }
     }
     try {
+        // Stage boundaries. Each one sits between two complete operations, so a stop never leaves
+        // an operand that a later stage could read.
+        check_cancelled(cancellation, "forward start");
+        // A failed or cancelled decode cannot contribute tensor-use evidence
+        // to a later call. Seal this audit only after a completed forward.
+        if (!impl->table.fully_consumed) {
+            for (TensorEntry &entry : impl->table.entries) entry.used = false;
+        }
         Params p;
         p.num_queries = num_queries;
         p.grid_h = grid_h;
         p.grid_w = grid_w;
         p.image = image_rgb_1024;
+        p.cancellation = cancellation;
         std::vector<std::vector<float>> transposed;
         if (tap_channels_last) {
             transposed.resize(4);
             const size_t plane = static_cast<size_t>(grid_h) * grid_w;
             for (int l = 0; l < 4; ++l) {
+                check_cancelled(cancellation, "tap transpose");
                 transposed[l].resize(plane * kVisionDim);
                 const float * src = visual_taps_4[l];
                 for (size_t pi = 0; pi < plane; ++pi) {
@@ -1738,12 +1831,14 @@ bool WeVisMaskDecoder::forward(
         Runner run {impl->table, p};
 
         Mat enc[kLevels];
+        check_cancelled(cancellation, "vision encoder");
         run.run_visual_encoder(enc);
 
         Mat memory;
         memory.reset(kLevels * grid_h * grid_w, 1, kHidden);
         const int level_plane = grid_h * grid_w;
         for (int l = 0; l < kLevels; ++l) {
+            check_cancelled(cancellation, "memory transpose");
             const float * src = enc[l].v.data();
             float * dst = memory.v.data() + static_cast<size_t>(l) * level_plane * kHidden;
             for (int c = 0; c < kHidden; ++c) {
@@ -1760,18 +1855,23 @@ bool WeVisMaskDecoder::forward(
         Mat queries;
         queries.reset(num_queries, 1, kHidden);
         std::memcpy(queries.v.data(), content.v.data(), sizeof(float) * content.n());
+        check_cancelled(cancellation, "transformer");
         run.run_transformer(memory, queries, query_pos);
 
         Mat pixel_feature;
+        check_cancelled(cancellation, "pixel fusion");
         run.run_pixel_fusion(enc, pixel_feature);
         for (int l = 0; l < kLevels; ++l) enc[l].release();
 
         Mat coarse;
+        check_cancelled(cancellation, "mask predictor");
         run.run_mask_predictor(queries, pixel_feature, coarse);
         std::memcpy(out.mask_logits_coarse.data(), coarse.v.data(),
                     sizeof(float) * static_cast<size_t>(s2_plane) * num_queries);
+        check_cancelled(cancellation, "cascade");
         run.run_cascade(pixel_feature, queries, coarse, out.mask_logits.data(),
                         out.mask_logits_aux.data());
+        check_cancelled(cancellation, "output");
 
         if (!impl->table.fully_consumed) {
             std::string unused;
@@ -1788,9 +1888,13 @@ bool WeVisMaskDecoder::forward(
             impl->table.fully_consumed = true;
         }
     } catch (const std::exception & e) {
+        // A failed or cancelled decode publishes nothing: the output struct is emptied so a caller
+        // cannot mistake a half-written mask for a result.
+        out = DecoderOutput();
         error = e.what();
         return false;
     } catch (...) {
+        out = DecoderOutput();
         error = "wevis_decoder: unknown failure";
         return false;
     }

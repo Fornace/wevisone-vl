@@ -55,6 +55,15 @@ public:
     // - boxes01: [num_queries * 4] FP32 normalized [x1, y1, x2, y2] in [0, 1]
     // - num_queries: number of object instances (Q >= 1)
     // - tap_channels_last: if true, each visual_taps_4[lvl] is [grid_h, grid_w, 1024] and will be transposed to [1024, grid_h, grid_w]
+    //
+    // `cancellation` is the bound session's flag (null when the caller has none) and is required
+    // explicitly at every call site. forward() polls it between production stages and between each
+    // costly encoder, decoder and cascade block, including inside the long convolution and
+    // element-wise passes, which are sliced only where the slices are independent; it never polls
+    // inside a running CBLAS kernel. A requested flag stops the decode at the next boundary and
+    // returns false with an error that begins with "cancelled: mask decoder <stage>"; `out` is then
+    // reset to its default DecoderOutput, so no partial mask vectors are published. Any other
+    // failure also clears those vectors and reports its original error text.
     bool forward(
         const float * image_rgb_1024,
         const float * const visual_taps_4[4],
@@ -64,6 +73,7 @@ public:
         const float * boxes01,
         int num_queries,
         bool tap_channels_last,
+        const std::atomic<bool> * cancellation,
         DecoderOutput & out,
         std::string & error
     ) const;

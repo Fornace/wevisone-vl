@@ -7,6 +7,7 @@ build/
 native/resident/build-next/
 native/resident/build-tree/
 native/resident/build-checked/
+native/resident/build-cancel/
 dist/
 *.egg-info/
 .DS_Store
