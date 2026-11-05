@@ -130,6 +130,96 @@ typedef struct {
 #define WEVIS_CANDIDATE_CORNER_COUNT 16
 #define WEVIS_CANDIDATE_COORD_TOKEN_COUNT 4
 
+// Shapes of one training capture, asserted on the returned struct:
+// - the mask decoder always consumes a square 1024 canvas, so rgb_canvas is always
+//   3 * 1024 * 1024 floats;
+// - each of the four pre-merge taps is 1024 channels over the 16-pixel patch grid of the model's
+//   resized target, so tap_height and tap_width travel with the result;
+// - the teacher row is the 2048-wide pre-final-RMSNorm state;
+// - the mask canvas is the decoder's own full-resolution output.
+#define WEVIS_CAPTURE_CANVAS_SIDE 1024
+#define WEVIS_CAPTURE_RGB_CHANNELS 3
+#define WEVIS_CAPTURE_TAP_COUNT 4
+#define WEVIS_CAPTURE_TAP_CHANNELS 1024
+#define WEVIS_CAPTURE_T_SEG_STRIDE 2048
+// Patches are (channel, temporal, 16, 16) BF16 words, 3 * 2 * 16 * 16 of them per patch.
+#define WEVIS_CAPTURE_PATCH_VECTOR 1536
+// One 2x2 patch block becomes one key row, and the attention kernels hold at most 8192 keys, so
+// no admitted request can present a larger patch grid than this. The capture refuses a grid the
+// encoder could not have consumed rather than growing patch_words without a native bound.
+#define WEVIS_CAPTURE_MAX_PATCHES 32768
+
+// One frozen training capture from the SAME single teacher-forced matte pass as
+// wevis_session_matte_one_forward: same image cache entry, same prefix, same suffix prefill,
+// same consumed <OBJ>, same decoder call. No tensor below is re-inferred, re-derived or
+// upsampled from another one, and no second forward is run to fill this struct.
+//
+// Buffers, all released together with wevis_free_training_capture_result:
+// - rgb_canvas: [3 * canvas * canvas] FP32 CHW in [0, 1], the 1024 canvas the mask decoder read.
+// - taps: [tap_count * tap_channels * tap_height * tap_width] FP32, tap-major then channel-major
+//   then row then column; tap i is the pre-merge output of vision block tap_block[i].
+// - patch_words: [patch_word_count] uint16 BF16 words, [patch_h * patch_w, patch_vector] then
+//   flattened patch-major, patch_vector = 1536 = (channel, temporal, 16, 16). These are the exact
+//   words the vision encoder consumed for this image entry, copied from the cached packed vector
+//   rather than re-packed or re-decoded, so a consumer on a host whose JPEG decoder differs gets
+//   the model's real encoder input instead of a second opinion about it. patch_h and patch_w are
+//   the 16-pixel target grid and equal tap_height and tap_width.
+// - t_seg: [t_seg_stride] FP32 pre-final-RMSNorm state at the position that consumed <OBJ>.
+// - mask_logits: [mask_height * mask_width] FP32 raw canvas logits with sigmoid NOT applied.
+//   This is the training target. It is never replaced by the alpha bytes.
+// - alpha_u8: [alpha_width * alpha_height] at the source image size, byte-identical to what
+//   wevis_session_matte_one_forward returns for the same inputs.
+//
+// The identity fields name the exact bytes and preprocessing chain that produced the tensors, so
+// a capture can be rejected when it does not belong to the weights it will train. The unsuffixed
+// model and decoder digests are the same values wevis_session_model_sha256 and
+// wevis_session_decoder_sha256 report, recorded here so one result carries its own provenance.
+// aux and coarse decoder diagnostics (S/2) are deliberately not published: the training target is
+// the full-resolution canvas above.
+typedef struct {
+    wevis_prefix_stats prefix;
+    char model_sha256[65];
+    char decoder_sha256[65];
+    char preprocessing_identity[256];
+    bool digests_verified;
+
+    int32_t canvas;         // WEVIS_CAPTURE_CANVAS_SIDE
+    int32_t rgb_canvas_count; // WEVIS_CAPTURE_RGB_CHANNELS * canvas * canvas
+    float * rgb_canvas;     // [rgb_canvas_count]
+
+    int32_t tap_count;      // WEVIS_CAPTURE_TAP_COUNT
+    int32_t tap_channels;   // WEVIS_CAPTURE_TAP_CHANNELS
+    int32_t tap_height;     // resized target height / 16
+    int32_t tap_width;      // resized target width / 16
+    int32_t tap_block[WEVIS_CAPTURE_TAP_COUNT]; // vision blocks 5, 11, 17, 23
+    size_t tap_plane_count; // tap_channels * tap_height * tap_width, one tap
+    float * taps;           // [tap_count * tap_plane_count]
+
+    int32_t patch_h;        // resized target height / 16, equal to tap_height
+    int32_t patch_w;        // resized target width / 16, equal to tap_width
+    int32_t patch_vector;   // WEVIS_CAPTURE_PATCH_VECTOR
+    size_t patch_word_count; // patch_h * patch_w * patch_vector
+    uint16_t * patch_words; // [patch_word_count], BF16 words the vision encoder consumed
+
+    int32_t t_seg_stride;   // WEVIS_CAPTURE_T_SEG_STRIDE
+    float * t_seg;          // [t_seg_stride]
+
+    int32_t mask_height;
+    int32_t mask_width;
+    float * mask_logits;    // [mask_height * mask_width], raw logits
+
+    int32_t alpha_width;
+    int32_t alpha_height;
+    uint8_t * alpha_u8;     // [alpha_width * alpha_height]
+
+    // The four coordinate token ids this pass teacher-forced, in x1, y1, x2, y2 order.
+    int32_t query_box_bins[4];
+
+    double vlm_forward_ms;  // the single suffix prefill command buffer, GPU time
+    double decoder_ms;      // the single FP32 Accelerate CPU decoder, wall time
+    double total_ms;        // wall clock for the call, host work included
+} wevis_training_capture_result;
+
 // Exact generative likelihood of each supplied candidate box from ONE forward pass over one
 // shared `<ref>{label}</ref><box>` prefix. Nothing is generated and no sampling penalty is
 // applied: every value is copied from the runtime verbatim.
@@ -332,6 +422,47 @@ bool wevis_session_matte_one_forward(
 );
 
 void wevis_free_matte_result(wevis_matte_result * result);
+
+// Capture the exact tensors the matte pass computed, for a training job that writes them out
+// itself. Inputs are the matte primitive's inputs: the image bytes, the two token lists, the
+// label tokens and the normalized reference box.
+//
+// Same contract as wevis_session_matte_one_forward, plus these:
+// - the image is acquired through the runtime's own image cache, so a repeated call on the same
+//   bytes and pixel budget reuses the cached vision planes and the same prefix KV;
+// - every published plane is checked for its documented element count and for finiteness, and a
+//   short plane, a non-finite value or a foreign plane fails the call instead of being returned;
+// - cancellation is the session binding's: a requested flag fails the call with an error that
+//   begins with "cancelled" and leaves the result zeroed, including on the multi-megabyte plane
+//   scans and copies;
+// - the caller owns every buffer and must release the whole result with
+//   wevis_free_training_capture_result before reusing the struct.
+//
+// At a 1024x1024 target, raw FP32 planes total about 84 MB: 12.6 MB RGB canvas,
+// 67.1 MB taps, 4.2 MB mask logits, 8 KB teacher state, plus source-sized U8 alpha and the
+// 4.7 MB BF16 patch word vector (1936 patches).
+// A larger target grid grows the taps and the patch words proportionally, up to the 32768-patch
+// grid the 8192-key attention capacity admits (100 MB of patch words). The call
+// temporarily holds both the runtime planes and the caller-owned copies.
+bool wevis_session_capture_training(
+    wevis_session * session,
+    const uint8_t * image_bytes,
+    size_t image_len,
+    const int32_t * sys_vis_start_tokens,
+    size_t n_sys_vis_start,
+    const int32_t * vis_end_task_tokens,
+    size_t n_vis_end_task,
+    const int32_t * label_tokens,
+    size_t n_label_tokens,
+    const float box01[4],
+    int32_t min_pixels,
+    int32_t max_pixels,
+    wevis_training_capture_result * out_result,
+    char * error_buf,
+    size_t error_cap
+);
+
+void wevis_free_training_capture_result(wevis_training_capture_result * result);
 
 // Score each candidate box by its exact generative likelihood under one shared prefix.
 //

@@ -958,6 +958,320 @@ void wevis_free_matte_result(wevis_matte_result * result) {
     std::memset(result, 0, sizeof(*result));
 }
 
+bool wevis_session_capture_training(
+    wevis_session * session,
+    const uint8_t * image_bytes,
+    size_t image_len,
+    const int32_t * sys_vis_start_tokens,
+    size_t n_sys_vis_start,
+    const int32_t * vis_end_task_tokens,
+    size_t n_vis_end_task,
+    const int32_t * label_tokens,
+    size_t n_label_tokens,
+    const float box01[4],
+    int32_t min_pixels,
+    int32_t max_pixels,
+    wevis_training_capture_result * out_result,
+    char * error_buf,
+    size_t error_cap
+) {
+    if (out_result == nullptr) {
+        copy_error("out_result is null", error_buf, error_cap);
+        return false;
+    }
+    std::memset(out_result, 0, sizeof(*out_result));
+    return guarded([&]() -> bool {
+        if (session == nullptr) {
+            copy_error("session is null", error_buf, error_cap);
+            return false;
+        }
+        std::string error;
+        std::vector<int32_t> sys_tokens;
+        std::vector<int32_t> task_tokens;
+        std::vector<int32_t> label;
+        if (!validate_image(image_bytes, image_len, error)
+            || !validate_pixel_budget(min_pixels, max_pixels, error)
+            || !copy_tokens(sys_vis_start_tokens, n_sys_vis_start, "sys_vis_start_tokens",
+                            sys_tokens, error)
+            || !copy_tokens(vis_end_task_tokens, n_vis_end_task, "vis_end_task_tokens",
+                            task_tokens, error)
+            || !copy_tokens(label_tokens, n_label_tokens, "label_tokens", label, error)) {
+            copy_error(error, error_buf, error_cap);
+            return false;
+        }
+        if (!validate_box_unit_range(box01, "box01", error)) {
+            copy_error(error, error_buf, error_cap);
+            return false;
+        }
+
+        wevis::TrainingCaptureOutput out;
+        if (!session->runtime.capture_training_one_forward(
+                image_bytes, image_len, sys_tokens, task_tokens, label, box01, min_pixels,
+                max_pixels, out, error)) {
+            copy_error(error, error_buf, error_cap);
+            return false;
+        }
+
+        // Every plane is asserted against the shape this ABI documents, so a runtime that returns
+        // a different canvas, tap layout, teacher row or decoder grid fails the call instead of
+        // publishing a mislabelled tensor.
+        if (out.canvas != WEVIS_CAPTURE_CANVAS_SIDE) {
+            copy_error("capture canvas is " + std::to_string(out.canvas) + ", expected "
+                       + std::to_string(WEVIS_CAPTURE_CANVAS_SIDE), error_buf, error_cap);
+            return false;
+        }
+        size_t canvas_pixels = 0;
+        size_t rgb_count = 0;
+        if (!checked_count(static_cast<size_t>(out.canvas), static_cast<size_t>(out.canvas),
+                           canvas_pixels)
+            || !checked_count(canvas_pixels, static_cast<size_t>(WEVIS_CAPTURE_RGB_CHANNELS),
+                              rgb_count)) {
+            copy_error("capture canvas element count overflows", error_buf, error_cap);
+            return false;
+        }
+        if (out.rgb_canvas.size() != rgb_count) {
+            copy_error("rgb canvas holds " + std::to_string(out.rgb_canvas.size())
+                       + " elements, expected " + std::to_string(rgb_count), error_buf,
+                       error_cap);
+            return false;
+        }
+        if (out.tap_count != WEVIS_CAPTURE_TAP_COUNT) {
+            copy_error("capture published " + std::to_string(out.tap_count)
+                       + " taps, expected " + std::to_string(WEVIS_CAPTURE_TAP_COUNT), error_buf,
+                       error_cap);
+            return false;
+        }
+        if (out.tap_channels != WEVIS_CAPTURE_TAP_CHANNELS) {
+            copy_error("capture tap channels are " + std::to_string(out.tap_channels)
+                       + ", expected " + std::to_string(WEVIS_CAPTURE_TAP_CHANNELS), error_buf,
+                       error_cap);
+            return false;
+        }
+        if (out.tap_h <= 0 || out.tap_w <= 0) {
+            copy_error("capture tap grid " + std::to_string(out.tap_h) + "x"
+                       + std::to_string(out.tap_w) + " is not positive", error_buf, error_cap);
+            return false;
+        }
+        size_t tap_plane = 0;
+        size_t tap_grid = 0;
+        size_t tap_total = 0;
+        if (!checked_count(static_cast<size_t>(out.tap_h), static_cast<size_t>(out.tap_w), tap_grid)
+            || !checked_count(static_cast<size_t>(out.tap_channels), tap_grid, tap_plane)
+            || !checked_count(tap_plane, static_cast<size_t>(out.tap_count), tap_total)) {
+            copy_error("capture tap element count overflows", error_buf, error_cap);
+            return false;
+        }
+        if (out.taps.size() != tap_total) {
+            copy_error("tap buffer holds " + std::to_string(out.taps.size())
+                       + " elements, expected " + std::to_string(tap_total), error_buf, error_cap);
+            return false;
+        }
+        if (out.t_seg.size() != static_cast<size_t>(WEVIS_CAPTURE_T_SEG_STRIDE)) {
+            copy_error("teacher state holds " + std::to_string(out.t_seg.size())
+                       + " elements, expected "
+                       + std::to_string(WEVIS_CAPTURE_T_SEG_STRIDE), error_buf, error_cap);
+            return false;
+        }
+        if (out.mask_h != out.canvas || out.mask_w != out.canvas) {
+            copy_error("mask canvas " + std::to_string(out.mask_h) + "x"
+                       + std::to_string(out.mask_w) + " is not positive", error_buf, error_cap);
+            return false;
+        }
+        size_t mask_count = 0;
+        if (!checked_count(static_cast<size_t>(out.mask_h), static_cast<size_t>(out.mask_w),
+                           mask_count)) {
+            copy_error("mask canvas element count overflows", error_buf, error_cap);
+            return false;
+        }
+        if (out.mask_logits.size() != mask_count) {
+            copy_error("mask logits hold " + std::to_string(out.mask_logits.size())
+                       + " elements, expected " + std::to_string(mask_count), error_buf,
+                       error_cap);
+            return false;
+        }
+        if (out.alpha_width <= 0 || out.alpha_height <= 0) {
+            copy_error("alpha plane " + std::to_string(out.alpha_width) + "x"
+                       + std::to_string(out.alpha_height) + " is not positive", error_buf,
+                       error_cap);
+            return false;
+        }
+        if (out.alpha_width != out.prefix.src_width
+            || out.alpha_height != out.prefix.src_height) {
+            copy_error("alpha plane " + std::to_string(out.alpha_width) + "x"
+                       + std::to_string(out.alpha_height) + " disagrees with prepared source "
+                       + std::to_string(out.prefix.src_width) + "x"
+                       + std::to_string(out.prefix.src_height), error_buf, error_cap);
+            return false;
+        }
+        size_t alpha_count = 0;
+        if (!checked_count(static_cast<size_t>(out.alpha_width),
+                           static_cast<size_t>(out.alpha_height), alpha_count)) {
+            copy_error("alpha element count overflows", error_buf, error_cap);
+            return false;
+        }
+        if (out.alpha_u8.size() != alpha_count) {
+            copy_error("alpha holds " + std::to_string(out.alpha_u8.size()) + " bytes, expected "
+                       + std::to_string(alpha_count), error_buf, error_cap);
+            return false;
+        }
+        if (!out.digests_verified) {
+            copy_error("training capture requires verified model and decoder digests", error_buf, error_cap);
+            return false;
+        }
+        if (out.tap_h * 16 != out.prefix.target_height || out.tap_w * 16 != out.prefix.target_width) {
+            copy_error("capture tap axes differ from prepared image geometry", error_buf, error_cap);
+            return false;
+        }
+        if (out.patch_vector != WEVIS_CAPTURE_PATCH_VECTOR) {
+            copy_error("capture patch vector is " + std::to_string(out.patch_vector)
+                       + ", expected " + std::to_string(WEVIS_CAPTURE_PATCH_VECTOR), error_buf,
+                       error_cap);
+            return false;
+        }
+        if (out.patch_h != out.prefix.grid_h || out.patch_w != out.prefix.grid_w) {
+            copy_error("capture patch grid " + std::to_string(out.patch_h) + "x"
+                       + std::to_string(out.patch_w) + " disagrees with prepared grid "
+                       + std::to_string(out.prefix.grid_h) + "x"
+                       + std::to_string(out.prefix.grid_w), error_buf, error_cap);
+            return false;
+        }
+        if (out.patch_h != out.tap_h || out.patch_w != out.tap_w) {
+            copy_error("capture patch grid differs from its tap grid", error_buf, error_cap);
+            return false;
+        }
+        size_t patch_count = 0;
+        size_t patch_word_count = 0;
+        if (!checked_count(static_cast<size_t>(out.patch_h), static_cast<size_t>(out.patch_w),
+                           patch_count)
+            || !checked_count(patch_count, static_cast<size_t>(out.patch_vector),
+                              patch_word_count)) {
+            copy_error("capture patch element count overflows", error_buf, error_cap);
+            return false;
+        }
+        if (patch_count == 0 || patch_count > WEVIS_CAPTURE_MAX_PATCHES) {
+            copy_error("capture patch grid holds " + std::to_string(patch_count)
+                       + " patches, outside 1.." + std::to_string(WEVIS_CAPTURE_MAX_PATCHES),
+                       error_buf, error_cap);
+            return false;
+        }
+        if (out.patch_words.size() != patch_word_count) {
+            copy_error("patch words hold " + std::to_string(out.patch_words.size())
+                       + " BF16 words, expected " + std::to_string(patch_word_count), error_buf,
+                       error_cap);
+            return false;
+        }
+        const auto isDigest = [](const std::string &s) {
+            return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            });
+        };
+        if (!isDigest(out.model_sha256) || !isDigest(out.decoder_sha256)) {
+            copy_error("capture identity digests are " + std::to_string(out.model_sha256.size())
+                       + " and " + std::to_string(out.decoder_sha256.size())
+                       + " hex characters, expected 64 each", error_buf, error_cap);
+            return false;
+        }
+        if (out.preprocessing_identity.empty()
+            || out.preprocessing_identity.size() >= sizeof(out_result->preprocessing_identity)) {
+            copy_error("preprocessing identity of " + std::to_string(out.preprocessing_identity.size())
+                       + " bytes does not fit the result field", error_buf, error_cap);
+            return false;
+        }
+
+        wevis_training_capture_result result;
+        std::memset(&result, 0, sizeof(result));
+        if (!fill_prefix(out.prefix, result.prefix, error)) {
+            copy_error(error, error_buf, error_cap);
+            return false;
+        }
+        OwnedBuffer<float> rgb_buffer;
+        OwnedBuffer<float> tap_buffer;
+        OwnedBuffer<uint16_t> patch_buffer;
+        OwnedBuffer<float> t_seg_buffer;
+        OwnedBuffer<float> mask_buffer;
+        OwnedBuffer<uint8_t> alpha_buffer;
+        if (!rgb_buffer.resize(rgb_count) || !tap_buffer.resize(tap_total)
+            || !patch_buffer.resize(patch_word_count)
+            || !t_seg_buffer.resize(static_cast<size_t>(WEVIS_CAPTURE_T_SEG_STRIDE))
+            || !mask_buffer.resize(mask_count) || !alpha_buffer.resize(alpha_count)) {
+            copy_error("cannot allocate " + std::to_string(rgb_count) + " + "
+                       + std::to_string(tap_total) + " + " + std::to_string(patch_word_count)
+                       + " + " + std::to_string(mask_count) + " + " + std::to_string(alpha_count)
+                       + " capture elements", error_buf, error_cap);
+            return false;
+        }
+        const auto copyPlane = [&](void *dest, const void *src, size_t bytes) {
+            constexpr size_t chunk = 1u << 20;
+            for (size_t offset = 0; offset < bytes; offset += chunk) {
+                if (session->cancel_flag && session->cancel_flag->load(std::memory_order_relaxed)) {
+                    throw std::runtime_error("cancelled: training capture plane copy");
+                }
+                std::memcpy(static_cast<uint8_t *>(dest) + offset,
+                            static_cast<const uint8_t *>(src) + offset, std::min(chunk, bytes-offset));
+            }
+        };
+        copyPlane(rgb_buffer.data(), out.rgb_canvas.data(), rgb_buffer.bytes());
+        copyPlane(tap_buffer.data(), out.taps.data(), tap_buffer.bytes());
+        // The patch words are copied as their own buffer: BF16 words, not floats, so they are
+        // never converted, rounded or re-packed on the way out.
+        copyPlane(patch_buffer.data(), out.patch_words.data(), patch_buffer.bytes());
+        copyPlane(t_seg_buffer.data(), out.t_seg.data(), t_seg_buffer.bytes());
+        copyPlane(mask_buffer.data(), out.mask_logits.data(), mask_buffer.bytes());
+        copyPlane(alpha_buffer.data(), out.alpha_u8.data(), alpha_buffer.bytes());
+
+        std::memcpy(result.model_sha256, out.model_sha256.data(), out.model_sha256.size());
+        result.model_sha256[out.model_sha256.size()] = '\0';
+        std::memcpy(result.decoder_sha256, out.decoder_sha256.data(), out.decoder_sha256.size());
+        result.decoder_sha256[out.decoder_sha256.size()] = '\0';
+        std::memcpy(result.preprocessing_identity, out.preprocessing_identity.data(),
+                    out.preprocessing_identity.size());
+        result.preprocessing_identity[out.preprocessing_identity.size()] = '\0';
+        result.digests_verified = out.digests_verified;
+        result.canvas = out.canvas;
+        result.rgb_canvas_count = static_cast<int32_t>(rgb_count);
+        result.rgb_canvas = rgb_buffer.release();
+        result.tap_count = out.tap_count;
+        result.tap_channels = out.tap_channels;
+        result.tap_height = out.tap_h;
+        result.tap_width = out.tap_w;
+        for (int tap = 0; tap < WEVIS_CAPTURE_TAP_COUNT; ++tap) {
+            result.tap_block[tap] = out.tap_blocks[tap];
+        }
+        result.tap_plane_count = tap_plane;
+        result.taps = tap_buffer.release();
+        result.patch_h = out.patch_h;
+        result.patch_w = out.patch_w;
+        result.patch_vector = out.patch_vector;
+        result.patch_word_count = patch_word_count;
+        result.patch_words = patch_buffer.release();
+        result.t_seg_stride = WEVIS_CAPTURE_T_SEG_STRIDE;
+        result.t_seg = t_seg_buffer.release();
+        result.mask_height = out.mask_h;
+        result.mask_width = out.mask_w;
+        result.mask_logits = mask_buffer.release();
+        result.alpha_width = out.alpha_width;
+        result.alpha_height = out.alpha_height;
+        result.alpha_u8 = alpha_buffer.release();
+        for (int index = 0; index < 4; ++index) result.query_box_bins[index] = out.query_box_bins[index];
+        result.vlm_forward_ms = out.vlm_forward_ms;
+        result.decoder_ms = out.decoder_ms;
+        result.total_ms = out.total_ms;
+        *out_result = result;
+        return true;
+    }, error_buf, error_cap);
+}
+
+void wevis_free_training_capture_result(wevis_training_capture_result * result) {
+    if (!result) return;
+    std::free(result->rgb_canvas);
+    std::free(result->taps);
+    std::free(result->patch_words);
+    std::free(result->t_seg);
+    std::free(result->mask_logits);
+    std::free(result->alpha_u8);
+    std::memset(result, 0, sizeof(*result));
+}
+
 bool wevis_session_score_candidate_likelihood(
     wevis_session * session,
     const uint8_t * image_bytes,

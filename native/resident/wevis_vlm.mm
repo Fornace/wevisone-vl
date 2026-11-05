@@ -149,6 +149,10 @@ constexpr float kRopeTheta = 5000000.0f;
 // imagineer_causal_gqa_attention_bf16 keeps its scores in a fixed threadgroup array and
 // returns without computing anything above this key count, so the runtime refuses instead.
 constexpr int kAttentionKeyCapacity = 8192;
+// Each 2x2 patch block contributes one key row, so the key capacity bounds the patch grid any
+// admitted request can present. A cached patch-word vector never exceeds this.
+constexpr size_t kMaxCapturePatches =
+    static_cast<size_t>(kAttentionKeyCapacity) * kMergeSize * kMergeSize;
 constexpr size_t kImageCacheCapacity = 4;
 
 const char *const kPinnedModelSha256 =
@@ -1049,6 +1053,43 @@ void alphaFromMaskLogits(const float *logits, int canvasWidth, int canvasHeight,
     }
 }
 
+// A training capture publishes planes a training job consumes as targets, so a wrong element
+// count or a non-finite value fails the call instead of being written out as a corrupt example.
+// The scan is also a cancellation point on the multi-megabyte planes, so an abandoned capture
+// stops before the next copy rather than after it.
+void requireFinitePlane(const float *data, size_t count, const char *name,
+                        const std::atomic<bool> *cancellation, const char *cancelStage) {
+    constexpr size_t kPollInterval = size_t(1) << 20;
+    for (size_t index = 0; index < count; ++index) {
+        if (!std::isfinite(data[index])) {
+            fail(std::string(name) + " has a non-finite value at index "
+                 + std::to_string(index));
+        }
+        if ((index % kPollInterval) == 0 && cancellation != nullptr
+            && cancellation->load(std::memory_order_relaxed)) {
+            fail(std::string("cancelled: ") + cancelStage);
+        }
+    }
+}
+
+// Same scan for the cached BF16 patch words. A word with the all-ones exponent (NaN or infinity)
+// fails the capture exactly as a non-finite FP32 plane does, and the scan is a cancellation point
+// so an abandoned capture stops before the copy rather than after it.
+void requireFiniteBf16Plane(const uint16_t *data, size_t count, const char *name,
+                            const std::atomic<bool> *cancellation, const char *cancelStage) {
+    constexpr size_t kPollInterval = size_t(1) << 20;
+    for (size_t index = 0; index < count; ++index) {
+        if ((data[index] & 0x7F80u) == 0x7F80u) {
+            fail(std::string(name) + " has a non-finite BF16 word at index "
+                 + std::to_string(index));
+        }
+        if ((index % kPollInterval) == 0 && cancellation != nullptr
+            && cancellation->load(std::memory_order_relaxed)) {
+            fail(std::string("cancelled: ") + cancelStage);
+        }
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -1084,6 +1125,10 @@ struct WeVisImageCacheEntry {
     uint64_t stamp = 0;
     std::vector<float> taps[4];   // [1024 * gridHeight * gridWidth] CHW, pre-merge
     std::vector<float> rgbCanvas; // [3 * 1024 * 1024] CHW in [0, 1]
+    // The exact BF16 words packPatches produced for this entry and encodeVision consumed,
+    // [gridHeight * gridWidth * kPatchVector]. Kept so a training capture publishes the encoder's
+    // own input instead of re-packing pixels through a second path.
+    std::vector<uint16_t> patchWords;
     NSMutableArray<id<MTLBuffer>> *keys = nil;   // 28 x [prefixTokens * 1024] BF16
     NSMutableArray<id<MTLBuffer>> *values = nil; // 28 x [prefixTokens * 1024] BF16
 };
@@ -2184,6 +2229,15 @@ struct wevis::WeVisNativeRuntime::Impl {
         const int gridWidth = targetWidth / kPatchSize;
         std::vector<uint16_t> patches;
         packPatches(resized.data(), targetWidth, gridHeight, gridWidth, patches);
+        // The cached patch words are the encoder's own input, so they are moved into the entry and
+        // the encoder reads them from there. Nothing re-packs them later.
+        const size_t patchCount = static_cast<size_t>(gridHeight) * static_cast<size_t>(gridWidth);
+        if (patchCount > kMaxCapturePatches
+            || patches.size() != patchCount * static_cast<size_t>(kPatchVector)) {
+            fail("packed " + std::to_string(patches.size()) + " patch words for "
+                 + std::to_string(patchCount) + " patches, expected "
+                 + std::to_string(patchCount * static_cast<size_t>(kPatchVector)));
+        }
         // The resamplers above write interleaved RGB8 rows. The mask decoder consumes
         // [3 * 1024 * 1024] FP32 in channel-height-width order (wevis_decoder.mm reads channel c at
         // image + c * 1024 * 1024), so the transpose has to happen here.
@@ -2215,8 +2269,9 @@ struct wevis::WeVisNativeRuntime::Impl {
         entry.gridWidth = gridWidth;
         entry.mergedTokens = gridHeight * gridWidth / (kMergeSize * kMergeSize);
         entry.rgbCanvas = std::move(rgbCanvas);
+        entry.patchWords = std::move(patches);
 
-        VisionConditioning vision = encodeVision(patches, gridHeight, gridWidth);
+        VisionConditioning vision = encodeVision(entry.patchWords, gridHeight, gridWidth);
         for (int tap = 0; tap < 4; ++tap) entry.taps[tap] = std::move(vision.taps[tap]);
         const double prefixMilliseconds = buildPrefix(entry, systemAndVisionStartTokens, vision);
         // Recorded only once the prefix command buffer completed and its rows were copied out, so a
@@ -2904,7 +2959,11 @@ bool wevis::WeVisNativeRuntime::score_boxes_one_forward(
             tokens.push_back(kRefEndToken);
             tokens.push_back(kBoxToken);
             for (int index = 0; index < 4; ++index) {
-                tokens.push_back(coordinateBin(referenceBox[index]));
+                // The released teacher-forced prompt spells a coordinate as its vocabulary token
+                // 151669 + bin (trainer/wevis/jev_primitives.py build_teacher_forced_matte_tokens
+                // through TokenIdLayout.coord_id), which is also what the presence and candidate
+                // likelihood paths here already push. A bare bin id is a different token.
+                tokens.push_back(kCoordBaseToken + coordinateBin(referenceBox[index]));
             }
             tokens.push_back(kObjToken);
 
@@ -3013,6 +3072,76 @@ bool wevis::WeVisNativeRuntime::matte_one_forward(
     const std::vector<int32_t> &vision_end_and_task_tokens,
     const std::vector<int32_t> &label_tokens, const float box01[4], int min_pixels, int max_pixels,
     MatteOneForwardOutput &out, std::string &error) {
+    return matte_forward_with_capture(image_bytes, image_len, system_and_vision_start_tokens,
+                                      vision_end_and_task_tokens, label_tokens, box01, min_pixels,
+                                      max_pixels, nullptr, out, error);
+}
+
+bool wevis::WeVisNativeRuntime::capture_training_one_forward(
+    const uint8_t *image_bytes, size_t image_len,
+    const std::vector<int32_t> &system_and_vision_start_tokens,
+    const std::vector<int32_t> &vision_end_and_task_tokens,
+    const std::vector<int32_t> &label_tokens, const float box01[4], int min_pixels, int max_pixels,
+    TrainingCaptureOutput &out, std::string &error) {
+    // One pass, one set of buffers. The shared body already has the teacher row, the decoder
+    // canvas and the alpha in hand, so they are moved into the capture instead of being computed
+    // again or upsampled from something else.
+    MatteOneForwardOutput matte;
+    TrainingCaptureOutput captured;
+    if (!matte_forward_with_capture(image_bytes, image_len, system_and_vision_start_tokens,
+                                    vision_end_and_task_tokens, label_tokens, box01, min_pixels,
+                                    max_pixels, &captured, matte, error)) {
+        return false;
+    }
+    captured.t_seg = std::move(matte.t_seg);
+    captured.mask_h = matte.decoder_out.height;
+    captured.mask_w = matte.decoder_out.width;
+    captured.mask_logits = std::move(matte.decoder_out.mask_logits);
+    captured.alpha_u8 = std::move(matte.alpha_u8);
+    const size_t maskCount = static_cast<size_t>(captured.mask_h) * captured.mask_w;
+    if (captured.mask_logits.size() < maskCount) {
+        error = "mask decoder returned " + std::to_string(captured.mask_logits.size())
+            + " canvas logits, expected " + std::to_string(maskCount);
+        return false;
+    }
+    captured.mask_logits.resize(maskCount);
+    if (captured.patch_h != captured.tap_h || captured.patch_w != captured.tap_w) {
+        error = "capture patch grid " + std::to_string(captured.patch_h) + "x"
+            + std::to_string(captured.patch_w) + " differs from tap grid "
+            + std::to_string(captured.tap_h) + "x" + std::to_string(captured.tap_w);
+        return false;
+    }
+    if (captured.patch_words.size()
+        != static_cast<size_t>(captured.patch_h) * static_cast<size_t>(captured.patch_w)
+            * static_cast<size_t>(captured.patch_vector)) {
+        error = "capture carries " + std::to_string(captured.patch_words.size())
+            + " patch words, expected "
+            + std::to_string(static_cast<size_t>(captured.patch_h) * captured.patch_w
+                             * static_cast<size_t>(captured.patch_vector));
+        return false;
+    }
+    // The alpha plane is the decoder's own output at the cached entry's source size, so the entry
+    // is what the dimensions are read from; a prefix stat that disagrees is not authoritative.
+    if (captured.alpha_u8.size()
+        != static_cast<size_t>(captured.alpha_width) * static_cast<size_t>(captured.alpha_height)) {
+        error = "capture alpha holds " + std::to_string(captured.alpha_u8.size())
+            + " bytes, expected " + std::to_string(captured.alpha_width) + "x"
+            + std::to_string(captured.alpha_height);
+        return false;
+    }
+    captured.vlm_forward_ms = matte.vlm_forward_ms;
+    captured.decoder_ms = matte.decoder_ms;
+    captured.total_ms = matte.total_ms;
+    out = std::move(captured);
+    return true;
+}
+
+bool wevis::WeVisNativeRuntime::matte_forward_with_capture(
+    const uint8_t *image_bytes, size_t image_len,
+    const std::vector<int32_t> &system_and_vision_start_tokens,
+    const std::vector<int32_t> &vision_end_and_task_tokens,
+    const std::vector<int32_t> &label_tokens, const float box01[4], int min_pixels, int max_pixels,
+    TrainingCaptureOutput *capture, MatteOneForwardOutput &out, std::string &error) {
     @autoreleasepool {
         try {
             if (impl_ == nullptr || !impl_->loaded) fail("runtime is not loaded");
@@ -3023,6 +3152,7 @@ bool wevis::WeVisNativeRuntime::matte_one_forward(
             if (vision_end_and_task_tokens.empty()) {
                 fail("vision_end_and_task tokens are empty");
             }
+            if (capture != nullptr) *capture = TrainingCaptureOutput();
             out = MatteOneForwardOutput();
             const Clock::time_point totalStart = Clock::now();
 
@@ -3048,8 +3178,13 @@ bool wevis::WeVisNativeRuntime::matte_one_forward(
             tokens.insert(tokens.end(), label_tokens.begin(), label_tokens.end());
             tokens.push_back(kRefEndToken);
             tokens.push_back(kBoxToken);
+            int32_t boxBins[4] = {0, 0, 0, 0};
             for (int index = 0; index < 4; ++index) {
-                tokens.push_back(coordinateBin(box[index]));
+                // Same released spelling as the presence and candidate likelihood paths use, and
+                // as trainer/wevis/jev_primitives.py build_teacher_forced_matte_tokens builds:
+                // the coordinate vocabulary token 151669 + bin, never a bare bin id.
+                boxBins[index] = kCoordBaseToken + coordinateBin(box[index]);
+                tokens.push_back(boxBins[index]);
             }
             tokens.push_back(kObjToken);
 
@@ -3083,6 +3218,91 @@ bool wevis::WeVisNativeRuntime::matte_one_forward(
             alphaFromMaskLogits(out.decoder_out.mask_logits.data(), out.decoder_out.width,
                                 out.decoder_out.height, entry.sourceWidth, entry.sourceHeight,
                                 out.alpha_u8);
+
+            if (capture != nullptr) {
+                // Everything below is the cached image entry this pass just consumed plus the
+                // identity of the pass, not a second production of the same tensors. The planes
+                // are copies because the cache entry stays resident for the next call.
+                impl_->throwIfCancelled("before training capture copy");
+                capture->prefix = out.prefix;
+                capture->model_sha256 = impl_->modelSha256;
+                capture->decoder_sha256 = impl_->decoderSha256;
+                capture->preprocessing_identity = kPreprocessingIdentity;
+                capture->digests_verified = impl_->digestsVerified;
+                capture->canvas = kCanvas;
+                capture->tap_count = 4;
+                capture->tap_channels = kVisionHidden;
+                capture->tap_h = entry.gridHeight;
+                capture->tap_w = entry.gridWidth;
+                capture->patch_h = entry.gridHeight;
+                capture->patch_w = entry.gridWidth;
+                capture->patch_vector = kPatchVector;
+                // The alpha plane is sized by the cache entry that produced it, which is the size
+                // alphaFromMaskLogits above was called with. Reading it from the prefix stats
+                // instead would label a plane with a stat rather than with its own geometry.
+                capture->alpha_width = entry.sourceWidth;
+                capture->alpha_height = entry.sourceHeight;
+                if (out.alpha_u8.size() != static_cast<size_t>(entry.sourceWidth)
+                        * static_cast<size_t>(entry.sourceHeight)) {
+                    fail("alpha plane holds " + std::to_string(out.alpha_u8.size())
+                         + " bytes, expected " + std::to_string(entry.sourceWidth) + "x"
+                         + std::to_string(entry.sourceHeight));
+                }
+                for (int tap = 0; tap < 4; ++tap) capture->tap_blocks[tap] = kTapBlocks[tap];
+                for (int index = 0; index < 4; ++index) capture->query_box_bins[index] = boxBins[index];
+
+                const size_t rgbCount = static_cast<size_t>(3) * kCanvas * kCanvas;
+                if (entry.rgbCanvas.size() != rgbCount) {
+                    fail("cached 1024 canvas holds " + std::to_string(entry.rgbCanvas.size())
+                         + " elements, expected " + std::to_string(rgbCount));
+                }
+                const size_t tapPlaneCount = static_cast<size_t>(kVisionHidden)
+                    * static_cast<size_t>(entry.gridHeight) * static_cast<size_t>(entry.gridWidth);
+                const size_t patchCount = static_cast<size_t>(entry.gridHeight)
+                    * static_cast<size_t>(entry.gridWidth);
+                const size_t patchWordCount = patchCount * static_cast<size_t>(kPatchVector);
+                if (patchCount > kMaxCapturePatches) {
+                    fail("cached patch grid holds " + std::to_string(patchCount)
+                         + " patches, above the native " + std::to_string(kMaxCapturePatches));
+                }
+                if (entry.patchWords.size() != patchWordCount) {
+                    fail("cached patch words hold " + std::to_string(entry.patchWords.size())
+                         + " BF16 words, expected " + std::to_string(patchWordCount));
+                }
+                for (int tap = 0; tap < 4; ++tap) {
+                    if (entry.taps[tap].size() != tapPlaneCount) {
+                        fail("cached tap for block " + std::to_string(kTapBlocks[tap]) + " holds "
+                             + std::to_string(entry.taps[tap].size()) + " elements, expected "
+                             + std::to_string(tapPlaneCount));
+                    }
+                }
+                if (out.t_seg.size() != static_cast<size_t>(kLanguageHidden)) {
+                    fail("teacher state holds " + std::to_string(out.t_seg.size())
+                         + " elements, expected " + std::to_string(kLanguageHidden));
+                }
+                // Shapes are settled, so nothing below can publish a half-filled plane.
+                capture->rgb_canvas = entry.rgbCanvas;
+                capture->patch_words = entry.patchWords;
+                capture->taps.resize(tapPlaneCount * 4);
+                for (int tap = 0; tap < 4; ++tap) {
+                    std::memcpy(capture->taps.data() + static_cast<size_t>(tap) * tapPlaneCount,
+                                entry.taps[tap].data(), tapPlaneCount * sizeof(float));
+                }
+                impl_->throwIfCancelled("during training capture copy");
+                const size_t maskCount = static_cast<size_t>(out.decoder_out.height)
+                    * static_cast<size_t>(out.decoder_out.width);
+                requireFinitePlane(capture->rgb_canvas.data(), rgbCount, "rgb canvas",
+                                   impl_->cancellation, "during training capture");
+                requireFinitePlane(capture->taps.data(), capture->taps.size(), "visual taps",
+                                   impl_->cancellation, "during training capture");
+                requireFiniteBf16Plane(capture->patch_words.data(), capture->patch_words.size(),
+                                       "patch words", impl_->cancellation,
+                                       "during training capture");
+                requireFinitePlane(out.t_seg.data(), out.t_seg.size(), "teacher state",
+                                   impl_->cancellation, "during training capture");
+                requireFinitePlane(out.decoder_out.mask_logits.data(), maskCount, "mask logits",
+                                   impl_->cancellation, "during training capture");
+            }
             out.total_ms = millisecondsSince(totalStart);
             return true;
         } catch (const std::exception &failure) {

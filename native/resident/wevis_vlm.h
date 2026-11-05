@@ -173,6 +173,71 @@ struct MatteOneForwardOutput {
     double total_ms = 0.0;
 };
 
+// One frozen training capture from the SAME single teacher-forced matte pass over
+// "<ref>{label}</ref><box><x1><y1><x2><y2><OBJ>". Every tensor below is a buffer this runtime
+// already computed for that pass: the vision planes the mask decoder consumed, the teacher state
+// at the consumed <OBJ>, and the decoder's own canvas output. Nothing here is recomputed,
+// re-inferred, upsampled or approximated, and no second forward is run to fill it.
+//
+// Tensors, all FP32 except the alpha bytes, all row-major contiguous:
+// - rgb_canvas: [3 * canvas * canvas] CHW in [0, 1], the 1024 canvas the decoder consumed.
+// - taps: [tap_count * tap_channels * tap_h * tap_w], tap-major then channel-major then row then
+//   column. tap_count is 4, tap_channels is 1024, and tap i is the pre-merge output of
+//   tap_blocks[i] at the 16-pixel patch grid of target_width x target_height.
+// - patch_words: [patch_h * patch_w * patch_vector] uint16 BF16 words, patch-major then
+//   (channel, temporal, 16, 16), patch_vector 1536. These are the entry's own packed patches, the
+//   same vector the vision encoder consumed, not a re-pack of the resized pixels: a consumer on
+//   another host reproduces the encoder input by copying these words instead of decoding the
+//   image with a different JPEG implementation. patch_h and patch_w are the entry's 16-pixel
+//   target grid and equal tap_h and tap_w.
+// - t_seg: the pre-final-RMSNorm [2048] row at the position that consumed <OBJ>, the exact row
+//   the mask decoder's query builder is driven by.
+// - mask_logits: [mask_h * mask_w] raw canvas logits, sigmoid not applied. This is the training
+//   target; alpha_u8 is the primitive's own byte output for callers who compare against
+//   matte_one_forward, and it is never a substitute for the logits.
+// - alpha_u8: [alpha_width * alpha_height] at the source image size.
+// - query_box_bins: the four coordinate token ids this pass teacher-forced.
+//
+// The identity fields name the exact bytes and preprocessing chain that produced the tensors, so
+// a capture can be rejected when it does not belong to the weights it will train.
+struct TrainingCaptureOutput {
+    ImagePrefixStats prefix;
+    std::string model_sha256;
+    std::string decoder_sha256;
+    std::string preprocessing_identity;
+    bool digests_verified = false;
+
+    int canvas = 0;
+    std::vector<float> rgb_canvas;
+    int tap_count = 0;
+    int tap_channels = 0;
+    int tap_h = 0;
+    int tap_w = 0;
+    int tap_blocks[4] = {0, 0, 0, 0};
+    std::vector<float> taps;
+
+    int patch_h = 0;
+    int patch_w = 0;
+    int patch_vector = 0;
+    std::vector<uint16_t> patch_words;
+
+    std::vector<float> t_seg;
+
+    int mask_h = 0;
+    int mask_w = 0;
+    std::vector<float> mask_logits;
+
+    int alpha_width = 0;
+    int alpha_height = 0;
+    std::vector<uint8_t> alpha_u8;
+
+    int query_box_bins[4] = {0, 0, 0, 0};
+
+    double vlm_forward_ms = 0.0;
+    double decoder_ms = 0.0;
+    double total_ms = 0.0;
+};
+
 class WeVisNativeRuntime {
 public:
     WeVisNativeRuntime();
@@ -257,6 +322,28 @@ public:
         std::string & error
     );
 
+    // Step 2e: the same single teacher-forced matte pass, additionally publishing the exact
+    // tensors that pass computed. `matte_one_forward` and this method share one body, so the
+    // capture is the primitive's own pass rather than a repetition of it: same image cache entry,
+    // same prefix, same suffix prefill, same <OBJ> row, same decoder call.
+    //
+    // Cancellation, box validation, pixel budget validation and the identity checks are the
+    // matte path's own. On top of those the capture checks that every published plane has the
+    // documented element count and is finite, and it fails the call instead of returning a NaN, a
+    // short plane or a plane from another image.
+    bool capture_training_one_forward(
+        const uint8_t * image_bytes,
+        size_t image_len,
+        const std::vector<int32_t> & system_and_vision_start_tokens,
+        const std::vector<int32_t> & vision_end_and_task_tokens,
+        const std::vector<int32_t> & label_tokens,
+        const float box01[4],
+        int min_pixels,
+        int max_pixels,
+        TrainingCaptureOutput & out,
+        std::string & error
+    );
+
     // Step 2d: exact generative likelihood of each candidate box, ONE forward pass over the shared
     // `<ref>{label}</ref><box>` prefix.
     // - The prefix is the full suffix `<task_prompt><|im_end|>\n<|im_start|>assistant\n` followed by
@@ -316,6 +403,24 @@ public:
 private:
     struct Impl;
     Impl * impl_ = nullptr;
+
+    // The one body behind matte_one_forward and capture_training_one_forward.
+    // `capture`, when non-null, additionally receives the image planes and the identity of the
+    // pass; the primitive output is always filled. No path below runs a forward that the other
+    // does not.
+    bool matte_forward_with_capture(
+        const uint8_t * image_bytes,
+        size_t image_len,
+        const std::vector<int32_t> & system_and_vision_start_tokens,
+        const std::vector<int32_t> & vision_end_and_task_tokens,
+        const std::vector<int32_t> & label_tokens,
+        const float box01[4],
+        int min_pixels,
+        int max_pixels,
+        TrainingCaptureOutput * capture,
+        MatteOneForwardOutput & out,
+        std::string & error
+    );
 };
 
 } // namespace wevis

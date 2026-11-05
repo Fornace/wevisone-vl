@@ -6,12 +6,16 @@ import Darwin
 // loads another copy. One explicit immutable reference binds its weights and settings.
 final class WevisResident: @unchecked Sendable {
     let referenceURL: URL
+    private let captureRoot: URL?
     private var session: OpaquePointer?
     private var snapshot: WevisReference.Loaded?
     private var tokenizer: TextBPETokenizer?
     private var prefixTokens: [Int32] = []
 
-    init(referenceURL: URL) { self.referenceURL = referenceURL }
+    init(referenceURL: URL) {
+        self.referenceURL = referenceURL
+        self.captureRoot = ProcessInfo.processInfo.environment["WEVISONE_CAPTURE_ROOT"].map { URL(fileURLWithPath:$0, isDirectory:true) }
+    }
     deinit { unload() }
 
     func unload() {
@@ -114,7 +118,7 @@ final class WevisResident: @unchecked Sendable {
     func prepare(_ request: [String: Any], cancellation: OpaquePointer) throws -> Prepared {
         guard !wevis_cancel_is_requested(cancellation) else { throw WevisError("cancelled", "Client disconnected") }
         let allowed: Set<String> = ["image", "task", "select", "reference_boxes", "max_new_tokens", "max_pixels",
-                                    "exempt_coord_penalty", "primitive", "box", "candidate_boxes"]
+                                    "exempt_coord_penalty", "primitive", "box", "candidate_boxes", "capture_id", "capture_features"]
         guard Set(request.keys).isSubset(of: allowed) else {
             throw WevisError("invalid_request", "Unknown fields: \(Set(request.keys).subtracting(allowed).sorted())")
         }
@@ -149,7 +153,7 @@ final class WevisResident: @unchecked Sendable {
         }
         let primitive: String?
         if let raw = request["primitive"] {
-            guard let name = raw as? String, ["presence", "box_score", "box_likelihood", "matte"].contains(name) else {
+            guard let name = raw as? String, ["presence", "box_score", "box_likelihood", "matte", "training_capture"].contains(name) else {
                 throw WevisError("invalid_request", "Unknown primitive")
             }
             guard !select.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -161,7 +165,14 @@ final class WevisResident: @unchecked Sendable {
                 guard request["box"] == nil, request["candidate_boxes"] == nil else {
                     throw WevisError("invalid_request", "presence takes no boxes")
                 }
-            case "matte":
+            case "matte", "training_capture":
+                if name == "training_capture" {
+                    guard captureRoot != nil, let id = request["capture_id"] as? String, !id.isEmpty,
+                          id.utf8.count <= 128, id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45,95].contains($0) }) else {
+                        throw WevisError("invalid_request", "training_capture needs a producer-configured capture root and ASCII capture_id")
+                    }
+                    if let raw = request["capture_features"] { _ = try wevisBool(raw, name:"capture_features") }
+                }
                 guard let box = request["box"], request["candidate_boxes"] == nil else {
                     throw WevisError("invalid_request", "matte needs a box and takes no candidate_boxes")
                 }
@@ -185,6 +196,9 @@ final class WevisResident: @unchecked Sendable {
             guard request["box"] == nil, request["candidate_boxes"] == nil else {
                 throw WevisError("invalid_request", "box and candidate_boxes belong to primitive requests")
             }
+        }
+        if primitive != "training_capture", request["capture_id"] != nil || request["capture_features"] != nil {
+            throw WevisError("invalid_request", "Capture options need training_capture primitive")
         }
         if let raw = request["max_pixels"] { _ = try wevisInteger(raw, name: "max_pixels") }
         if let raw = request["max_new_tokens"] { _ = try wevisInteger(raw, name: "max_new_tokens") }
@@ -348,7 +362,7 @@ final class WevisResident: @unchecked Sendable {
                                   imageSHA: String, select: String, suffix: [Int32], maxPixels: Int32,
                                   sess: OpaquePointer, tok: TextBPETokenizer, snap: WevisReference.Loaded,
                                   start: ContinuousClock.Instant, cancellation: OpaquePointer) throws -> [String: Any] {
-        guard ["presence", "box_score", "box_likelihood", "matte"].contains(name) else { throw WevisError("invalid_request", "Unknown primitive") }
+        guard ["presence", "box_score", "box_likelihood", "matte", "training_capture"].contains(name) else { throw WevisError("invalid_request", "Unknown primitive") }
         let labels = try tok.encode(select).map(Int32.init)
         let minPixels = snap.generation.min_pixels
         var error = [CChar](repeating: 0, count: 2048)
@@ -381,6 +395,50 @@ final class WevisResident: @unchecked Sendable {
                       "p_absent_third": p.p_absent_third, "x1_probs": probs, "x1_argmax_bin": Int(p.x1_argmax),
                       "x1_expected_norm": p.x1_expected]
             info = vision(p.prefix); forwardMS = p.forward_ms
+        case "training_capture":
+            guard let root = captureRoot, let id = request["capture_id"] as? String, let raw = request["box"] else {
+                throw WevisError("invalid_request", "Training capture inputs missing")
+            }
+            let box = try wevisBox(raw, width:width, height:height)
+            let norm = box.enumerated().map { Float($0.element / Double($0.offset%2 == 0 ? width : height)) }
+            let include = try request["capture_features"].map { try wevisBool($0, name:"capture_features") } ?? false
+            let binding: [String:Any] = ["model":identity(sess,snap), "image":["sha256":imageSHA,"width":width,"height":height],
+                                       "pixel_budget":["min_pixels":minPixels,"max_pixels":maxPixels],
+                                       "select":select, "source_box_px":box,
+                                       "prefix_token_ids":prefixTokens, "suffix_token_ids":suffix, "label_token_ids":labels]
+            if let retained = try retainedWevisCapture(root:root,id:id,metadata:binding,includeFeatures:include) {
+                result = ["capture":retained,"source_box_px":box,"retained_capture":true]
+                info = ["capture_reused":true,"max_pixels":maxPixels]
+                forwardMS = 0
+                break
+            }
+            var p = wevis_training_capture_result()
+            let ok = data.withUnsafeBytes { bytes in
+                prefixTokens.withUnsafeBufferPointer { prefix in
+                    suffix.withUnsafeBufferPointer { suffix in
+                        labels.withUnsafeBufferPointer { labels in
+                            norm.withUnsafeBufferPointer { box in
+                                wevis_session_capture_training(sess, bytes.bindMemory(to:UInt8.self).baseAddress, data.count,
+                                    prefix.baseAddress, prefix.count, suffix.baseAddress, suffix.count,
+                                    labels.baseAddress, labels.count, box.baseAddress, minPixels, maxPixels,
+                                    &p, &error, error.count)
+                            }
+                        }
+                    }
+                }
+            }
+            guard ok else { throw WevisError(wevis_cancel_is_requested(cancellation) ? "cancelled" : "runtime", wevisErrorText(error)) }
+            defer { wevis_free_training_capture_result(&p) }
+            guard p.digests_verified, Int(p.prefix.src_width) == width, Int(p.prefix.src_height) == height else {
+                throw WevisError("identity", "Training capture is not source bound")
+            }
+            info = vision(p.prefix)
+            var captureMetadata = binding
+            captureMetadata["vision"] = info
+            let archive = try writeWevisCapture(p, root:root, id:id, includeFeatures:include, cancellation:cancellation,
+                metadata:captureMetadata)
+            result = ["capture":archive, "decoder_ms":p.decoder_ms, "source_box_px":box]
+            forwardMS = p.vlm_forward_ms
         case "matte":
             guard let raw = request["box"], snap.decoderURL != nil else { throw WevisError("invalid_request", "matte requires box and a decoder reference") }
             let box = try wevisBox(raw, width: width, height: height)

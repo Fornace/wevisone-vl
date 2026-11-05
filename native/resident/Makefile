@@ -12,7 +12,7 @@ FRAMEWORKS := -framework Foundation -framework Metal -framework MetalPerformance
 METALFLAGS := -std=metal4.1 -fmetal-math-mode=safe -fmetal-math-fp32-functions=precise -ffp-contract=off -I$(IMAGINEER_KERNELS)
 TOKENIZER := $(IMAGINEER)/Sources/ImagineerTokenizer/TextBPETokenizer.swift
 KERNEL_INPUTS := $(addprefix $(IMAGINEER_KERNELS)/,ImagineerPrimitives.metal ImagineerPrimitivesUtility.metal ImagineerTextBF16.metal ImagineerTextVisionPrimitives.metal ImagineerVisionPrimitives.metal ImagineerVisionReferencePrimitives.metal)
-SWIFT_SOURCES := WevisSupport.swift WevisTokens.swift WevisResident.swift WevisService.swift
+SWIFT_SOURCES := WevisSupport.swift WevisTokens.swift WevisResident.swift WevisCapture.swift WevisService.swift
 
 all: $(BUILD)/wevisone-resident $(BUILD)/wevis_kernels.metallib
 
