@@ -127,13 +127,14 @@ comparison below ran inside one GPU-locked session. Card settings, 512-token pix
 | Prefix prefill (GPU) | 744 | 46 | (with vision) |
 | Prompt suffix prefill (GPU) | 189 | 26 | (with vision) |
 | Decode, 15 tokens (wall) | 914 GPU | 70 in 5 passes; 165 in 15 passes without drafts | 114 to 212 |
-| New image, compute | about 2,770 | 240 to 320 | 300 to 450 |
-| Repeated image, runtime | about 980 | about 100 | not cached |
+| New image, compute | about 2,770 | 200 to 320 | 300 to 450 |
+| Repeated image, runtime | about 980 | 80 to 100 | not cached |
 | Presence, one forward | 159 | 23 to 31 | none |
 | box_likelihood, 4 candidates | 288 | 37 | none |
 
 Every request through the one-shot producer pays its own SHA-256 and load: 4.2 to 4.6 s
-end to end in the same session. The resident pays them once per process lifetime: 2.46 s
+end to end in the same session. Through the published reference a new image took 272 to
+301 ms and a repeated one 154 to 181 ms at the client, socket and base64 included. The resident pays them once per process lifetime: 2.46 s
 of weight SHA-256 with a warm page cache, then about 0.57 s of first-touch work in the first
 request. Request transport no longer rescans the request for its newline (quadratic) and
 decodes base64 from UTF-8 bytes (53 ms to 1.2 ms on 2.6 MB).
@@ -151,7 +152,11 @@ hands mtmd the transformers-resized bitmap and is the correct reference; on squa
 one-shot builds agree. Against it, the resident matched moss apple, Imagineer apple, porch table
 and the explicit `none` exactly; the bottle label (390, 426, 610, 762 against 391, 427, 609,
 762), parked bicycles (x2 217 against 219), palm tree (y1 155 against 154) and barred window
-(y2 384 against 387) differ by 1 to 3 bins of 1000.
+(y2 384 against 387) differ by 1 to 3 bins of 1000. Over those 8 and the 24 owner images
+(referring on each question's object phrase), the published resident matched that reference
+token for token on 21/32 and the previous resident (185e0a7, built separately) on 22/32, with
+the same spread of the rest: 1 bin on 5, 2 on 4 (3 for the previous), 3 on 1 and 10 on the
+whole-room `h3_classroom` box for both. Every absence matched.
 
 Accuracy on the 24 owner images behind `systemone-24images-eval.json` (12 present, 12 absent):
 - `presence` on the question's object phrase separates every case: present p_present
