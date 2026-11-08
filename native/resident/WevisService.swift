@@ -141,13 +141,17 @@ final class WevisService: @unchecked Sendable {
             DispatchQueue.global(qos: .utility).async { self.shutdown(); exit(0) }
         }
         self.idle = idle; idle.resume()
-        // Load now, so a client that started this process finds the model loading or ready.
+        // Load now when the GPU is free, so a client that started this process finds the model
+        // loading or ready. A busy GPU defers the load to the first request, which then loads
+        // under its own lease instead of queueing every request behind a waiting preload.
         work.async { [self] in
             guard let op = try? WevisOperation() else { return }
             state.lock(); let key = UUID(); operations[key] = op; state.unlock()
             defer { state.lock(); operations.removeValue(forKey: key); state.unlock() }
             do {
-                let lockFD = try gpuLease(op)
+                guard let lockFD = try gpuLease(op, peer: nil, wait: false) else {
+                    fputs("WEVIS_PRELOAD_DEFERRED GPU lock is busy\n", stderr); return
+                }
                 defer { if lockFD >= 0 { ftruncate(lockFD, 0); flock(lockFD, LOCK_UN); close(lockFD) } }
                 try model.load(cancellation: op.cancellation)
             } catch { fputs("WeVis preload failed: \(error)\n", stderr) }
@@ -224,7 +228,9 @@ final class WevisService: @unchecked Sendable {
     // Existing native helper's flock is also used by direct service jobs. In externally
     // locked verification, require the actual lock holder's recorded child PID to be our
     // process group, plus a held flock. A request cannot grant itself GPU ownership.
-    private func gpuLease(_ op: WevisOperation) throws -> Int32 {
+    // Returns the held lock descriptor, -1 when the work runs under a lock someone else holds
+    // for it, or nil when wait is false and the lock is busy.
+    private func gpuLease(_ op: WevisOperation, peer: Int32?, wait: Bool = true) throws -> Int32? {
         let path = "/tmp/fornace-gpu.lock"
         let fd = open(path, O_RDWR | O_CREAT, 0o666)
         guard fd >= 0 else { throw WevisError("gpu_lock", String(cString: strerror(errno))) }
@@ -245,7 +251,12 @@ final class WevisService: @unchecked Sendable {
             }
             return -1
         }
+        // A client whose own process, or an ancestor of it, holds the lock lends it to its
+        // request (a GPU-locked harness driving Imagineer or Eugeny). The holder is the lock
+        // file's first line: a pid or a process group.
+        if let peer, Self.lockHeldByAncestor(fd, peer: peer) { close(fd); return -1 }
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            if !wait, errno == EWOULDBLOCK { close(fd); return nil }
             guard errno == EWOULDBLOCK || errno == EINTR else { close(fd); throw WevisError("gpu_lock", String(cString: strerror(errno))) }
             if op.cancelled { close(fd); throw WevisError("cancelled", "Cancelled while waiting for GPU") }
             usleep(20_000)
@@ -256,6 +267,27 @@ final class WevisService: @unchecked Sendable {
             flock(fd, LOCK_UN); close(fd); throw WevisError("gpu_lock", "Cannot record GPU ownership")
         }
         return fd
+    }
+
+    private static func lockHeldByAncestor(_ fd: Int32, peer: Int32) -> Bool {
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { flock(fd, LOCK_UN); return false }
+        guard errno == EWOULDBLOCK else { return false }
+        var bytes = [UInt8](repeating: 0, count: 128)
+        let n = pread(fd, &bytes, bytes.count, 0)
+        guard n > 0, let first = String(decoding: bytes.prefix(n), as: UTF8.self).split(separator: "\n").first,
+              let holder = Int32(first), holder > 1 else { return false }
+        var pid: pid_t = 0
+        var length = socklen_t(MemoryLayout<pid_t>.size)
+        guard getsockopt(peer, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 else { return false }
+        for _ in 0..<64 where pid > 1 {
+            if pid == holder || getpgid(pid) == holder { return true }
+            var info = kinfo_proc()
+            var size = MemoryLayout<kinfo_proc>.stride
+            var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+            guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return false }
+            pid = info.kp_eproc.e_ppid
+        }
+        return false
     }
 
     private func handle(_ fd: Int32) {
@@ -326,7 +358,7 @@ final class WevisService: @unchecked Sendable {
                 if op.cancelled { throw WevisError("cancelled", "Client disconnected") }
                 let prepared = try model.prepare(request, cancellation: op.cancellation)
                 if op.cancelled { throw WevisError("cancelled", "Client disconnected during request preparation") }
-                let lockFD = try gpuLease(op)
+                let lockFD = try gpuLease(op, peer: fd) ?? -1
                 defer { if lockFD >= 0 { ftruncate(lockFD, 0); flock(lockFD, LOCK_UN); close(lockFD) } }
                 defer { lastUse = .now }
                 fputs("WEVIS_OPERATION_BEGIN \(id)\n", stderr)
