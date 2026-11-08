@@ -76,7 +76,10 @@ typedef struct {
     int32_t n_obj;
     float * obj_states; // [n_obj * 2048], release with wevis_free_generate_result
     double suffix_prefill_ms;
-    double decode_ms;
+    double decode_ms;      // GPU time of the decode passes
+    double decode_wall_ms; // host wall time of the decode loop
+    int32_t decode_passes;
+    int32_t draft_tokens_accepted;
     double total_ms;
 } wevis_generate_result;
 
@@ -325,6 +328,10 @@ bool wevis_session_generate(
     float repetition_penalty,
     bool exempt_coord_penalty,
     bool capture_obj_states,
+    // Optional expected answer head, verified by the model's own greedy choices. It never changes
+    // the emitted ids; it only lets one decode pass confirm several of them. May be null with 0.
+    const int32_t * draft_tokens,
+    size_t n_draft_tokens,
     wevis_generate_result * out_result,
     char * error_buf,
     size_t error_cap

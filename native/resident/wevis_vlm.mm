@@ -68,6 +68,7 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -142,7 +143,6 @@ constexpr double kProbabilitySlack = 1e-12;
 
 constexpr float kLayerNormEpsilon = 1e-6f;
 constexpr float kRmsEpsilon = 1e-6f;
-// wevis_vision_attention_online_bf16 holds the 1 / sqrt(64) vision scale itself.
 constexpr float kLanguageScoreScale = 0.0883883476f; // 1 / sqrt(128)
 constexpr float kRopeTheta = 5000000.0f;
 
@@ -221,24 +221,6 @@ struct TextMropeParameters {
     uint32_t reserved;
 };
 
-// Mirrors WeVisTreeAttentionParameters in wevis_kernels.metal exactly: the kernel reads this
-// layout as its constant argument, so a field added on one side only would reinterpret the other.
-struct WeVisTreeAttentionParameters {
-    uint32_t queryCount;
-    uint32_t keyCount;
-    uint32_t queryHeads;
-    uint32_t keyValueHeads;
-    uint32_t headDimension;
-    // Keys [0, sharedKeyCount) are the cached prefix and are visible to every query row; keys
-    // [sharedKeyCount, keyCount) are the suffix rows, and query row r owns suffix row r.
-    uint32_t sharedKeyCount;
-    uint32_t maskWords;
-    float scoreScale;
-    uint32_t reserved;
-};
-static_assert(sizeof(WeVisTreeAttentionParameters) == 36,
-              "WeVisTreeAttentionParameters must keep the metal kernel's constant layout");
-
 struct WeVisUnshuffleTapParameters {
     uint32_t gridH;
     uint32_t gridW;
@@ -252,6 +234,79 @@ struct NativeTextScatterParameters {
     uint32_t sequenceLength;
     uint32_t reserved;
 };
+
+// Mirrors of the decode / vision structs in wevis_kernels.metal.
+struct WeVisCausalPrefillParameters {
+    uint32_t queryCount;
+    uint32_t keyCount;
+    uint32_t queryOffset;
+    float scale;
+};
+
+struct WeVisVisionAttentionParameters {
+    uint32_t tokens;
+    float scale;
+    uint32_t reserved0;
+    uint32_t reserved1;
+};
+
+struct WeVisGemvParameters {
+    uint32_t rows;
+    uint32_t columns;
+    uint32_t inner;
+    uint32_t split1;
+    uint32_t split2;
+    uint32_t outStride0;
+    uint32_t outStride1;
+    uint32_t outStride2;
+    uint32_t rowGroups;
+};
+
+struct WeVisQKPrepareParameters {
+    uint32_t rows;
+    uint32_t startRow;
+    uint32_t headDimension;
+    float epsilon;
+};
+
+struct WeVisSelectParameters {
+    uint32_t rows;
+    uint32_t vocabulary;
+    uint32_t gatherCount;
+    uint32_t reserved;
+};
+
+struct WeVisSelectResult {
+    float value;
+    uint32_t token;
+    uint32_t nonfinite;
+    uint32_t reserved;
+};
+static_assert(sizeof(WeVisSelectResult) == 16, "WeVisSelectResult layout");
+
+struct WeVisDecodeAttentionParameters {
+    uint32_t rows;
+    uint32_t queryOffset;
+    uint32_t chunks;
+    float scale;
+    uint32_t treeKeys;
+    uint32_t maskWords;
+    uint32_t reserved0;
+    uint32_t reserved1;
+};
+constexpr uint32_t kDecodeAttentionChunk = 64; // wevis_decode_chunk
+constexpr int kDecodeAttentionChunks = 128;     // 8192 keys / 64
+
+// Decode passes hold at most this many rows: the last generated token plus a teacher-forced draft.
+constexpr int kMaxDecodeRows = 16;
+// Distinct ids whose penalty the host applies per row (every id seen or drafted in one request).
+constexpr int kMaxGatherIds = 8448;
+// Session KV rows reserved beyond a freshly built prefix (the released 4096-token decode budget
+// plus a prompt suffix), so an ordinary request on that image
+// reuses the prefix already in the session instead of reallocating and copying it back.
+constexpr int kSessionHeadroomRows = 4096 + 256;
+constexpr int32_t kBoxEndToken = 152673;  // </box>
+constexpr int32_t kPointEndToken = 152675; // </point>
 
 // ---------------------------------------------------------------------------------------------
 // Numeric helpers
@@ -1142,7 +1197,10 @@ struct wevis::WeVisNativeRuntime::Impl {
     // -- device and kernels --------------------------------------------------------------
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
-    std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
+    // Pipelines are built on first use from the loaded library, so a cold load compiles only the
+    // kernels a request actually dispatches. Calls are serialized by the caller.
+    id<MTLLibrary> library = nil;
+    mutable std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
 
     // -- weight archive ------------------------------------------------------------------
     int weightFd = -1;
@@ -1171,6 +1229,10 @@ struct wevis::WeVisNativeRuntime::Impl {
     NSMutableArray<id<MTLBuffer>> *sessionKeys = nil;
     NSMutableArray<id<MTLBuffer>> *sessionValues = nil;
     int sessionCapacity = 0;
+    // Identity (entry key + prefix token list) of the prefix rows the session currently holds in
+    // [0, prefixTokens). Requests only write rows at or above prefixTokens, so the rows stay valid
+    // until another prefix is built or loaded, or the session is reallocated. Empty when unknown.
+    mutable std::string sessionPrefix;
 
     Impl() = default;
     ~Impl() { closeWeights(); }
@@ -1327,30 +1389,28 @@ struct wevis::WeVisNativeRuntime::Impl {
         if (queue == nil) fail("no Metal command queue");
         NSError *error = nil;
         NSURL *url = [NSURL fileURLWithPath:@(metallibPath.c_str())];
-        id<MTLLibrary> library = [device newLibraryWithURL:url error:&error];
+        library = [device newLibraryWithURL:url error:&error];
         if (library == nil) {
             fail(metallibPath + ": "
                  + (error.localizedDescription != nil ? error.localizedDescription.UTF8String
                                                       : "metallib cannot be loaded"));
         }
         pipelines.clear();
-        for (NSString *name in library.functionNames) {
-            id<MTLFunction> function = [library newFunctionWithName:name];
-            if (function == nil) continue;
-            id<MTLComputePipelineState> pipeline =
-                [device newComputePipelineStateWithFunction:function error:&error];
-            if (pipeline == nil) {
-                fail(metallibPath + ": pipeline " + name.UTF8String + ": "
-                     + error.localizedDescription.UTF8String);
-            }
-            pipelines[name.UTF8String] = pipeline;
-        }
     }
 
     id<MTLComputePipelineState> pipeline(const char *name) const {
         auto iterator = pipelines.find(name);
-        if (iterator == pipelines.end()) fail(std::string("metallib is missing kernel ") + name);
-        return iterator->second;
+        if (iterator != pipelines.end()) return iterator->second;
+        id<MTLFunction> function = [library newFunctionWithName:@(name)];
+        if (function == nil) fail(std::string("metallib is missing kernel ") + name);
+        NSError *error = nil;
+        id<MTLComputePipelineState> built = [device newComputePipelineStateWithFunction:function error:&error];
+        if (built == nil) {
+            fail(std::string("pipeline ") + name + ": "
+                 + (error.localizedDescription != nil ? error.localizedDescription.UTF8String : "unknown error"));
+        }
+        pipelines.emplace(name, built);
+        return built;
     }
 
     id<MTLBuffer> allocate(size_t bytes) const {
@@ -1358,6 +1418,19 @@ struct wevis::WeVisNativeRuntime::Impl {
         id<MTLBuffer> buffer = [device newBufferWithLength:bytes
                                                    options:MTLResourceStorageModeShared];
         if (buffer == nil) fail("Metal allocation of " + std::to_string(bytes) + " bytes failed");
+        return buffer;
+    }
+
+    // Grow-only scratch reused by every serialized call: a new image or request no longer pays
+    // fresh page-faulting allocations. Every pooled buffer is fully written by the phase that
+    // reads it, and no pooled buffer outlives the call that filled it.
+    mutable std::unordered_map<std::string, id<MTLBuffer>> pool;
+    id<MTLBuffer> pooled(const std::string &key, size_t bytes) const {
+        if (bytes == 0) bytes = 16;
+        auto found = pool.find(key);
+        if (found != pool.end() && found->second.length >= bytes) return found->second;
+        id<MTLBuffer> buffer = allocate(bytes);
+        pool[key] = buffer;
         return buffer;
     }
 
@@ -1417,6 +1490,30 @@ struct wevis::WeVisNativeRuntime::Impl {
         return end > start ? (end - start) * 1000.0 : 0.0;
     }
 
+    // Ends and commits a phase without waiting. Cancellation before the commit releases it
+    // uncommitted; a committed buffer must be passed to join().
+    id<MTLCommandBuffer> commit(Phase &phase, const char *stage) const {
+        [phase.encoder endEncoding];
+        id<MTLCommandBuffer> commandBuffer = phase.commandBuffer;
+        phase.encoder = nil;
+        phase.commandBuffer = nil;
+        if (cancellationRequested()) fail(std::string("cancelled before GPU commit: ") + stage);
+        [commandBuffer commit];
+        return commandBuffer;
+    }
+
+    // Waits for a committed buffer to complete and returns its GPU milliseconds.
+    double join(id<MTLCommandBuffer> commandBuffer, const char *stage) const {
+        [commandBuffer waitUntilCompleted];
+        if (commandBuffer.error != nil) {
+            fail(std::string("command buffer: ") + commandBuffer.error.localizedDescription.UTF8String);
+        }
+        const CFTimeInterval start = commandBuffer.GPUStartTime;
+        const CFTimeInterval end = commandBuffer.GPUEndTime;
+        if (cancellationRequested()) fail(std::string("cancelled after GPU completion: ") + stage);
+        return end > start ? (end - start) * 1000.0 : 0.0;
+    }
+
     // ---------------------------------------------------------------------------------
     // Dispatch helpers
     // ---------------------------------------------------------------------------------
@@ -1448,6 +1545,11 @@ struct wevis::WeVisNativeRuntime::Impl {
         if (rows == 1 && inner <= 6144) {
             launch(phase, "wevis_bf16_gemv", MTLSizeMake((columns + 3) / 4, 1, 1),
                    MTLSizeMake(128, 1, 1));
+            return;
+        }
+        if (inner % 32 == 0) {
+            launch(phase, "wevis_bf16_linear_wide",
+                   MTLSizeMake((columns + 127) / 128, (rows + 63) / 64, 1), MTLSizeMake(128, 1, 1));
             return;
         }
         launch(phase, "imagineer_bf16_linear",
@@ -1609,43 +1711,250 @@ struct wevis::WeVisNativeRuntime::Impl {
                MTLSizeMake(queryRows, kLanguageHeads, 1), MTLSizeMake(32, 1, 1));
     }
 
-    // Same query/KV buffers and the same one-SIMD-group-per-(row, head) shape as
-    // causalAttention, but every query row carries its own ancestor mask over the suffix rows
-    // [sharedKeyCount, keyCount). See wevis_tree_gqa_attention_bf16.
-    void treeAttention(Phase &phase, id<MTLBuffer> query, id<MTLBuffer> keyCache,
-                       id<MTLBuffer> valueCache, id<MTLBuffer> output, uint32_t queryRows,
-                       uint32_t keyCount, uint32_t sharedKeyCount, id<MTLBuffer> rowMask,
-                       uint32_t maskWords) const {
-        WeVisTreeAttentionParameters parameters{queryRows,
-                                                keyCount,
-                                                static_cast<uint32_t>(kLanguageHeads),
-                                                static_cast<uint32_t>(kKeyValueHeads),
-                                                static_cast<uint32_t>(kLanguageHeadDimension),
-                                                sharedKeyCount,
-                                                maskWords,
-                                                kLanguageScoreScale,
-                                                0};
+    // Prefill rows (prefix and prompt suffix): MPP flash attention over the same query and cache
+    // layouts and the same causal rule as causalAttention. Decode passes keep causalAttention,
+    // whose per-row arithmetic does not depend on how many rows a pass holds.
+    void prefillAttention(Phase &phase, id<MTLBuffer> query, id<MTLBuffer> keyCache,
+                          id<MTLBuffer> valueCache, id<MTLBuffer> output, uint32_t queryRows,
+                          uint32_t keyCount, uint32_t queryOffset) const {
+        const WeVisCausalPrefillParameters parameters{queryRows, keyCount, queryOffset, kLanguageScoreScale};
         [phase.encoder setBuffer:query offset:0 atIndex:0];
         [phase.encoder setBuffer:keyCache offset:0 atIndex:1];
         [phase.encoder setBuffer:valueCache offset:0 atIndex:2];
         [phase.encoder setBuffer:output offset:0 atIndex:3];
         bindConstant(phase.encoder, &parameters, sizeof(parameters), 4);
-        [phase.encoder setBuffer:rowMask offset:0 atIndex:5];
-        launch(phase, "wevis_tree_gqa_attention_bf16",
-               MTLSizeMake(queryRows, kLanguageHeads, 1), MTLSizeMake(32, 1, 1));
+        launch(phase, "wevis_causal_gqa_attention_mpp_bf16",
+               MTLSizeMake((queryRows + 127) / 128, kLanguageHeads, 1), MTLSizeMake(256, 1, 1));
     }
 
+    // Candidate-lattice rows: every row sees the shared prefix [0, sharedKeyCount) and exactly the
+    // suffix rows set in its own ancestor mask. Split over 64-key chunks like decode attention;
+    // a chunk with no visible key for a row contributes nothing.
+    void treeAttention(Phase &phase, id<MTLBuffer> query, id<MTLBuffer> keyCache,
+                       id<MTLBuffer> valueCache, id<MTLBuffer> output, uint32_t queryRows,
+                       uint32_t keyCount, uint32_t sharedKeyCount, id<MTLBuffer> rowMask,
+                       uint32_t maskWords) const {
+        const uint32_t chunks = (keyCount + kDecodeAttentionChunk - 1) / kDecodeAttentionChunk;
+        const WeVisDecodeAttentionParameters parameters{queryRows, sharedKeyCount, chunks,
+                                                        kLanguageScoreScale, keyCount, maskWords, 0, 0};
+        id<MTLBuffer> partial = pooled("tree.partial", static_cast<size_t>(queryRows) * kLanguageHeads
+                                                           * chunks * kLanguageHeadDimension * 4);
+        id<MTLBuffer> stats = pooled("tree.stats", static_cast<size_t>(queryRows) * kLanguageHeads * chunks * 8);
+        [phase.encoder setBuffer:query offset:0 atIndex:0];
+        [phase.encoder setBuffer:keyCache offset:0 atIndex:1];
+        [phase.encoder setBuffer:valueCache offset:0 atIndex:2];
+        [phase.encoder setBuffer:partial offset:0 atIndex:3];
+        [phase.encoder setBuffer:stats offset:0 atIndex:4];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 5);
+        [phase.encoder setBuffer:rowMask offset:0 atIndex:6];
+        launch(phase, "wevis_decode_attention_partial_bf16", MTLSizeMake(queryRows, kLanguageHeads, chunks),
+               MTLSizeMake(32, 1, 1));
+        [phase.encoder setBuffer:partial offset:0 atIndex:0];
+        [phase.encoder setBuffer:stats offset:0 atIndex:1];
+        [phase.encoder setBuffer:output offset:0 atIndex:2];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 3);
+        launch(phase, "wevis_decode_attention_merge_bf16", MTLSizeMake(queryRows, kLanguageHeads, 1),
+               MTLSizeMake(32, 1, 1));
+    }
+
+    // FP32 logits for `rows` activation rows starting at `rowOffset`. Up to kMaxDecodeRows rows
+    // stream the 625 MB head once through the decode GEMV; larger blocks use the MPP GEMM.
     void lmHead(Phase &phase, id<MTLBuffer> activation, id<MTLBuffer> logits, uint32_t rows,
                 uint32_t rowOffset) const {
+        const NSUInteger activationOffset =
+            static_cast<NSUInteger>(rowOffset) * kLanguageHidden * 2;
+        if (rows <= static_cast<uint32_t>(kMaxDecodeRows)) {
+            gemv(phase, 3, activation, activationOffset, rows, kVocabulary, kLanguageHidden,
+                 {kNameLmHead}, logits, nil, nil, kVocabulary, 0, 0);
+            return;
+        }
         LinearParameters parameters{rows, static_cast<uint32_t>(kVocabulary),
-                                    static_cast<uint32_t>(kLanguageHidden), rowOffset};
-        [phase.encoder setBuffer:activation offset:0 atIndex:0];
+                                    static_cast<uint32_t>(kLanguageHidden), 0};
+        [phase.encoder setBuffer:activation offset:activationOffset atIndex:0];
         bindTensor(phase.encoder, kNameLmHead, 1,
                    static_cast<uint64_t>(kVocabulary) * kLanguageHidden * 2);
         [phase.encoder setBuffer:logits offset:0 atIndex:2];
         bindConstant(phase.encoder, &parameters, sizeof(parameters), 3);
-        launch(phase, "wevis_bf16_lm_head_f32", MTLSizeMake((kVocabulary + 3) / 4, rows, 1),
-               MTLSizeMake(128, 1, 1));
+        launch(phase, "wevis_bf16_linear_wide_f32",
+               MTLSizeMake((kVocabulary + 127) / 128, (rows + 63) / 64, 1), MTLSizeMake(128, 1, 1));
+    }
+
+    // Decode GEMV over `rows` <= kMaxDecodeRows activation rows (see wevis_gemv_rows in
+    // wevis_kernels.metal). mode 0 stores bf16 into up to three column segments, 1 adds into
+    // `out0` in place, 2 is the fused gate/up SiLU (weights[0] gate, weights[1] up), 3 stores FP32.
+    void gemv(Phase &phase, int mode, id<MTLBuffer> activation, NSUInteger activationOffset,
+              uint32_t rows, uint32_t columns, uint32_t inner,
+              std::initializer_list<std::string> weights, id<MTLBuffer> out0, id<MTLBuffer> out1,
+              id<MTLBuffer> out2, uint32_t stride0, uint32_t stride1, uint32_t stride2,
+              uint32_t split1 = 0, uint32_t split2 = 0) const {
+        if (rows == 0 || rows > static_cast<uint32_t>(kMaxDecodeRows)) fail("decode GEMV row count out of range");
+        if (inner % 256 != 0) fail("decode GEMV needs inner % 256 == 0");
+        static const char *const kNames[4][3] = {
+            {"wevis_gemv_store_r1", "wevis_gemv_store_r2", "wevis_gemv_store_r4"},
+            {"wevis_gemv_residual_r1", "wevis_gemv_residual_r2", "wevis_gemv_residual_r4"},
+            {"wevis_gemv_gateup_r1", "wevis_gemv_gateup_r2", "wevis_gemv_gateup_r4"},
+            {"wevis_gemv_f32_r1", "wevis_gemv_f32_r2", "wevis_gemv_f32_r4"}};
+        static const uint32_t kColumnsPerGroup[3] = {8, 4, 2};
+        static const uint32_t kRowsPerGroup[3] = {1, 2, 4};
+        // One to four rows use their own variant; more rows run as groups of four. Every variant
+        // holds the same per-element arithmetic, so the choice never changes a value.
+        const int variant = rows <= 1 ? 0 : rows <= 2 ? 1 : 2;
+        const uint32_t rowGroups = (rows + kRowsPerGroup[variant] - 1) / kRowsPerGroup[variant];
+        uint32_t perGroup = kColumnsPerGroup[variant];
+        if (mode == 2) perGroup = perGroup > 1 ? perGroup / 2 : 1;
+        const uint32_t segmentColumns[3] = {split1 != 0 ? split1 : columns,
+                                            split2 != 0 ? split2 - split1 : 0,
+                                            split2 != 0 ? columns - split2 : 0};
+        WeVisGemvParameters parameters{rows, columns, inner,
+                                       split1 != 0 ? split1 : columns, split2 != 0 ? split2 : columns,
+                                       stride0, stride1, stride2, rowGroups};
+        [phase.encoder setBuffer:activation offset:activationOffset atIndex:0];
+        int index = 0;
+        for (const std::string &name : weights) {
+            const uint32_t weightRows = mode == 2 ? columns : segmentColumns[index];
+            bindTensor(phase.encoder, name, 1 + index, static_cast<uint64_t>(weightRows) * inner * 2);
+            ++index;
+        }
+        for (; index < 3; ++index) {
+            // Unused weight slots still need a bound buffer; they are never dereferenced.
+            [phase.encoder setBuffer:weightBuffer offset:0 atIndex:1 + index];
+        }
+        [phase.encoder setBuffer:out0 offset:0 atIndex:4];
+        [phase.encoder setBuffer:(out1 != nil ? out1 : out0) offset:0 atIndex:5];
+        [phase.encoder setBuffer:(out2 != nil ? out2 : out0) offset:0 atIndex:6];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 7);
+        launch(phase, kNames[mode][variant],
+               MTLSizeMake(rowGroups * ((columns + perGroup - 1) / perGroup), 1, 1), MTLSizeMake(128, 1, 1));
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Decode passes: persistent buffers and one command buffer per pass of <= 16 rows.
+    // ---------------------------------------------------------------------------------
+    struct DecodeBuffers {
+        id<MTLBuffer> tokens = nil;    // uint32 [16]
+        id<MTLBuffer> positions = nil; // uint32 [16 * 3]
+        id<MTLBuffer> hidden = nil;    // bf16 [16, 2048], residual stream (pre-final-norm after a pass)
+        id<MTLBuffer> norm = nil;      // bf16 [16, 2048]
+        id<MTLBuffer> query = nil;     // bf16 [16, 2048]
+        id<MTLBuffer> key = nil;       // bf16 [16, 1024]
+        id<MTLBuffer> value = nil;     // bf16 [16, 1024]
+        id<MTLBuffer> queryRope = nil; // bf16 [16, 2048]
+        id<MTLBuffer> attention = nil; // bf16 [16, 2048]
+        id<MTLBuffer> gated = nil;     // bf16 [16, 6144]
+        id<MTLBuffer> logits = nil;    // f32 [16, vocabulary]
+        id<MTLBuffer> excluded = nil;  // uint32 vocabulary bits
+        id<MTLBuffer> gatherIds = nil; // uint32 [kMaxGatherIds]
+        id<MTLBuffer> gathered = nil;  // f32 [16, kMaxGatherIds]
+        id<MTLBuffer> selected = nil;  // WeVisSelectResult [16]
+        id<MTLBuffer> attentionPartial = nil; // f32 [16, 16, kDecodeAttentionChunks, 128]
+        id<MTLBuffer> attentionStats = nil;   // float2 [16, 16, kDecodeAttentionChunks]
+    };
+    DecodeBuffers dec;
+
+    void prepareDecodeBuffers() {
+        if (dec.tokens != nil) return;
+        const size_t rows = kMaxDecodeRows;
+        dec.tokens = allocate(rows * 4);
+        dec.positions = allocate(rows * 3 * 4);
+        dec.hidden = allocate(rows * kLanguageHidden * 2);
+        dec.norm = allocate(rows * kLanguageHidden * 2);
+        dec.query = allocate(rows * kLanguageHidden * 2);
+        dec.key = allocate(rows * kKeyValueWidth * 2);
+        dec.value = allocate(rows * kKeyValueWidth * 2);
+        dec.queryRope = allocate(rows * kLanguageHidden * 2);
+        dec.attention = allocate(rows * kLanguageHidden * 2);
+        dec.gated = allocate(rows * kLanguageIntermediate * 2);
+        dec.logits = allocate(rows * static_cast<size_t>(kVocabulary) * 4);
+        dec.excluded = allocate(static_cast<size_t>((kVocabulary + 31) / 32) * 4);
+        dec.gatherIds = allocate(static_cast<size_t>(kMaxGatherIds) * 4);
+        dec.gathered = allocate(rows * static_cast<size_t>(kMaxGatherIds) * 4);
+        dec.selected = allocate(rows * sizeof(WeVisSelectResult));
+        dec.attentionPartial = allocate(rows * kLanguageHeads * kDecodeAttentionChunks * kLanguageHeadDimension * 4);
+        dec.attentionStats = allocate(rows * kLanguageHeads * kDecodeAttentionChunks * 8);
+    }
+
+    // Split-K decode attention (wevis_decode_attention_partial_bf16 + _merge_bf16).
+    void decodeAttention(Phase &phase, uint32_t rows, uint32_t startRow, int layer) const {
+        const WeVisDecodeAttentionParameters parameters{rows, startRow,
+                                                        static_cast<uint32_t>(kDecodeAttentionChunks),
+                                                        kLanguageScoreScale, 0, 0, 0, 0};
+        const uint32_t usedChunks = (startRow + rows + kDecodeAttentionChunk - 1) / kDecodeAttentionChunk;
+        if (usedChunks > static_cast<uint32_t>(kDecodeAttentionChunks)) fail("decode attention exceeds its key capacity");
+        [phase.encoder setBuffer:dec.queryRope offset:0 atIndex:0];
+        [phase.encoder setBuffer:sessionKeys[layer] offset:0 atIndex:1];
+        [phase.encoder setBuffer:sessionValues[layer] offset:0 atIndex:2];
+        [phase.encoder setBuffer:dec.attentionPartial offset:0 atIndex:3];
+        [phase.encoder setBuffer:dec.attentionStats offset:0 atIndex:4];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 5);
+        [phase.encoder setBuffer:dec.attentionStats offset:0 atIndex:6]; // tree mask unused
+        launch(phase, "wevis_decode_attention_partial_bf16", MTLSizeMake(rows, kLanguageHeads, usedChunks),
+               MTLSizeMake(32, 1, 1));
+        [phase.encoder setBuffer:dec.attentionPartial offset:0 atIndex:0];
+        [phase.encoder setBuffer:dec.attentionStats offset:0 atIndex:1];
+        [phase.encoder setBuffer:dec.attention offset:0 atIndex:2];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 3);
+        launch(phase, "wevis_decode_attention_merge_bf16", MTLSizeMake(rows, kLanguageHeads, 1),
+               MTLSizeMake(32, 1, 1));
+    }
+
+    // Embedding, 28 layers, final norm, head and greedy-selection support for `rows` tokens that
+    // land at KV rows [startRow, startRow + rows). The caller has written dec.tokens,
+    // dec.positions, dec.excluded and dec.gatherIds; every per-row operation is independent of
+    // `rows`, so a row's logits equal a one-row pass at the same position.
+    void encodeDecodeRows(Phase &phase, uint32_t rows, uint32_t startRow, uint32_t gatherCount) const {
+        embedding(phase, dec.tokens, dec.hidden, rows);
+        for (int layer = 0; layer < kLanguageLayers; ++layer) {
+            const std::string root = "model.language_model.layers." + std::to_string(layer) + ".";
+            rmsNorm(phase, root + "input_layernorm.weight", dec.hidden, 0, dec.norm, rows,
+                    kLanguageHidden, kRmsEpsilon);
+            gemv(phase, 0, dec.norm, 0, rows, kLanguageHidden + 2 * kKeyValueWidth, kLanguageHidden,
+                 {root + "self_attn.q_proj.weight", root + "self_attn.k_proj.weight",
+                  root + "self_attn.v_proj.weight"},
+                 dec.query, dec.key, dec.value, kLanguageHidden, kKeyValueWidth, kKeyValueWidth,
+                 kLanguageHidden, kLanguageHidden + kKeyValueWidth);
+            {
+                const WeVisQKPrepareParameters parameters{rows, startRow,
+                                                          static_cast<uint32_t>(kLanguageHeadDimension),
+                                                          kRmsEpsilon};
+                [phase.encoder setBuffer:dec.query offset:0 atIndex:0];
+                [phase.encoder setBuffer:dec.key offset:0 atIndex:1];
+                [phase.encoder setBuffer:dec.value offset:0 atIndex:2];
+                bindTensor(phase.encoder, root + "self_attn.q_norm.weight", 3, kLanguageHeadDimension * 2);
+                bindTensor(phase.encoder, root + "self_attn.k_norm.weight", 4, kLanguageHeadDimension * 2);
+                [phase.encoder setBuffer:dec.queryRope offset:0 atIndex:5];
+                [phase.encoder setBuffer:sessionKeys[layer] offset:0 atIndex:6];
+                [phase.encoder setBuffer:sessionValues[layer] offset:0 atIndex:7];
+                [phase.encoder setBuffer:dec.positions offset:0 atIndex:8];
+                bindConstant(phase.encoder, &parameters, sizeof(parameters), 9);
+                bindConstant(phase.encoder, &kRopeTheta, sizeof(kRopeTheta), 10);
+                launch(phase, "wevis_qk_norm_rope_store_bf16", MTLSizeMake(rows, 24, 1),
+                       MTLSizeMake(32, 1, 1));
+            }
+            decodeAttention(phase, rows, startRow, layer);
+            gemv(phase, 1, dec.attention, 0, rows, kLanguageHidden, kLanguageHidden,
+                 {root + "self_attn.o_proj.weight"}, dec.hidden, nil, nil, kLanguageHidden, 0, 0);
+            rmsNorm(phase, root + "post_attention_layernorm.weight", dec.hidden, 0, dec.norm, rows,
+                    kLanguageHidden, kRmsEpsilon);
+            gemv(phase, 2, dec.norm, 0, rows, kLanguageIntermediate, kLanguageHidden,
+                 {root + "mlp.gate_proj.weight", root + "mlp.up_proj.weight"}, dec.gated, nil, nil,
+                 kLanguageIntermediate, 0, 0);
+            gemv(phase, 1, dec.gated, 0, rows, kLanguageHidden, kLanguageIntermediate,
+                 {root + "mlp.down_proj.weight"}, dec.hidden, nil, nil, kLanguageHidden, 0, 0);
+        }
+        rmsNorm(phase, kNameLanguageNorm, dec.hidden, 0, dec.norm, rows, kLanguageHidden, kRmsEpsilon);
+        lmHead(phase, dec.norm, dec.logits, rows, 0);
+        encodeSelect(phase, rows, gatherCount);
+    }
+
+    void encodeSelect(Phase &phase, uint32_t rows, uint32_t gatherCount) const {
+        const WeVisSelectParameters parameters{rows, static_cast<uint32_t>(kVocabulary), gatherCount, 0};
+        [phase.encoder setBuffer:dec.logits offset:0 atIndex:0];
+        [phase.encoder setBuffer:dec.excluded offset:0 atIndex:1];
+        [phase.encoder setBuffer:dec.gatherIds offset:0 atIndex:2];
+        [phase.encoder setBuffer:dec.selected offset:0 atIndex:3];
+        [phase.encoder setBuffer:dec.gathered offset:0 atIndex:4];
+        bindConstant(phase.encoder, &parameters, sizeof(parameters), 5);
+        launch(phase, "wevis_select_rows_f32", MTLSizeMake(rows, 1, 1), MTLSizeMake(1024, 1, 1));
     }
 
     // ---------------------------------------------------------------------------------
@@ -1674,21 +1983,21 @@ struct wevis::WeVisNativeRuntime::Impl {
         const size_t keyValue = static_cast<size_t>(rows) * kKeyValueWidth * 2;
         const size_t intermediate = static_cast<size_t>(rows) * kLanguageIntermediate * 2;
         LayerScratch scratch;
-        scratch.a = allocate(hidden);
-        scratch.b = allocate(hidden);
-        scratch.norm = allocate(hidden);
-        scratch.query = allocate(hidden);
-        scratch.key = allocate(keyValue);
-        scratch.value = allocate(keyValue);
-        scratch.queryNorm = allocate(hidden);
-        scratch.keyNorm = allocate(keyValue);
-        scratch.queryRope = allocate(hidden);
-        scratch.keyRope = allocate(keyValue);
-        scratch.attention = allocate(hidden);
-        scratch.projected = allocate(hidden);
-        scratch.gate = allocate(intermediate);
-        scratch.up = allocate(intermediate);
-        scratch.gated = allocate(intermediate);
+        scratch.a = pooled("layer.a", hidden);
+        scratch.b = pooled("layer.b", hidden);
+        scratch.norm = pooled("layer.norm", hidden);
+        scratch.query = pooled("layer.query", hidden);
+        scratch.key = pooled("layer.key", keyValue);
+        scratch.value = pooled("layer.value", keyValue);
+        scratch.queryNorm = pooled("layer.queryNorm", hidden);
+        scratch.keyNorm = pooled("layer.keyNorm", keyValue);
+        scratch.queryRope = pooled("layer.queryRope", hidden);
+        scratch.keyRope = pooled("layer.keyRope", keyValue);
+        scratch.attention = pooled("layer.attention", hidden);
+        scratch.projected = pooled("layer.projected", hidden);
+        scratch.gate = pooled("layer.gate", intermediate);
+        scratch.up = pooled("layer.up", intermediate);
+        scratch.gated = pooled("layer.gated", intermediate);
         return scratch;
     }
 
@@ -1729,8 +2038,8 @@ struct wevis::WeVisNativeRuntime::Impl {
                 treeAttention(phase, scratch.queryRope, sessionKeys[layer], sessionValues[layer],
                               scratch.attention, rows, keyCount, start, treeMask, treeMaskWords);
             } else {
-                causalAttention(phase, scratch.queryRope, sessionKeys[layer], sessionValues[layer],
-                                scratch.attention, rows, keyCount, start);
+                prefillAttention(phase, scratch.queryRope, sessionKeys[layer], sessionValues[layer],
+                                 scratch.attention, rows, keyCount, start);
             }
             linear(phase, root + "self_attn.o_proj.weight", scratch.attention, scratch.projected,
                    rows, kLanguageHidden, kLanguageHidden);
@@ -1761,6 +2070,9 @@ struct wevis::WeVisNativeRuntime::Impl {
         NSMutableArray<id<MTLBuffer>> *deepstack = nil; // three [mergedTokens, 2048] BF16
         std::vector<float> taps[4];                     // CHW FP32 pre-merge taps
         double gpuMilliseconds = 0.0;
+        id<MTLCommandBuffer> commandBuffer = nil;       // committed, joined by completeVision
+        id<MTLBuffer> tapBuffers[4] = {nil, nil, nil, nil};
+        uint32_t patchCount = 0;
     };
 
     VisionConditioning encodeVision(const std::vector<uint16_t> &patches, int gridHeight,
@@ -1827,11 +2139,7 @@ struct wevis::WeVisNativeRuntime::Impl {
                 [device newBufferWithBytes:wPositions.data()
                                     length:(NSUInteger)(wPositions.size() * sizeof(uint32_t))
                                    options:MTLResourceStorageModeShared];
-            const uint32_t imageOffsets[2] = {0, patchCount};
-            id<MTLBuffer> offsetBuffer = [device newBufferWithBytes:imageOffsets
-                                                             length:sizeof(imageOffsets)
-                                                            options:MTLResourceStorageModeShared];
-            if (hBuffer == nil || wBuffer == nil || offsetBuffer == nil) {
+            if (hBuffer == nil || wBuffer == nil) {
                 fail("vision rotary buffers could not be created");
             }
 
@@ -1839,23 +2147,23 @@ struct wevis::WeVisNativeRuntime::Impl {
             const size_t patchIntermediateBytes =
                 static_cast<size_t>(patchCount) * kVisionIntermediate * 2;
             const size_t mergedBytes = static_cast<size_t>(mergedTokens) * kLanguageHidden * 2;
-            id<MTLBuffer> streamA = allocate(patchHiddenBytes);
-            id<MTLBuffer> streamB = allocate(patchHiddenBytes);
-            id<MTLBuffer> normalized = allocate(patchHiddenBytes);
-            id<MTLBuffer> qkv = allocate(patchHiddenBytes * 3);
-            id<MTLBuffer> query = allocate(patchHiddenBytes);
-            id<MTLBuffer> key = allocate(patchHiddenBytes);
-            id<MTLBuffer> value = allocate(patchHiddenBytes);
-            id<MTLBuffer> attention = allocate(patchHiddenBytes);
-            id<MTLBuffer> projected = allocate(patchHiddenBytes);
-            id<MTLBuffer> mlp = allocate(patchIntermediateBytes);
-            id<MTLBuffer> activated = allocate(patchIntermediateBytes);
-            id<MTLBuffer> mergeNorm = allocate(patchHiddenBytes); // [mergedTokens, 4096]
-            id<MTLBuffer> mergeActivated = allocate(patchHiddenBytes);
+            id<MTLBuffer> streamA = pooled("vision.streamA", patchHiddenBytes);
+            id<MTLBuffer> streamB = pooled("vision.streamB", patchHiddenBytes);
+            id<MTLBuffer> normalized = pooled("vision.normalized", patchHiddenBytes);
+            id<MTLBuffer> qkv = pooled("vision.qkv", patchHiddenBytes * 3);
+            id<MTLBuffer> query = pooled("vision.query", patchHiddenBytes);
+            id<MTLBuffer> key = pooled("vision.key", patchHiddenBytes);
+            id<MTLBuffer> value = pooled("vision.value", patchHiddenBytes);
+            id<MTLBuffer> attention = pooled("vision.attention", patchHiddenBytes);
+            id<MTLBuffer> projected = pooled("vision.projected", patchHiddenBytes);
+            id<MTLBuffer> mlp = pooled("vision.mlp", patchIntermediateBytes);
+            id<MTLBuffer> activated = pooled("vision.activated", patchIntermediateBytes);
+            id<MTLBuffer> mergeNorm = pooled("vision.mergeNorm", patchHiddenBytes); // [mergedTokens, 4096]
+            id<MTLBuffer> mergeActivated = pooled("vision.mergeActivated", patchHiddenBytes);
             id<MTLBuffer> tapBuffers[4] = {nil, nil, nil, nil};
             for (int tap = 0; tap < 4; ++tap) {
                 tapBuffers[tap] =
-                    allocate(static_cast<size_t>(kVisionHidden) * patchCount * sizeof(float));
+                    pooled("vision.tap" + std::to_string(tap), static_cast<size_t>(kVisionHidden) * patchCount * sizeof(float));
             }
 
             throwIfCancelled("before vision tower");
@@ -1901,14 +2209,16 @@ struct wevis::WeVisNativeRuntime::Impl {
                                   MTLSizeMake(patchHiddenCount, 1, 1), MTLSizeMake(256, 1, 1));
                 }
                 {
+                    // One image per tower call: all patches attend to all patches.
+                    const WeVisVisionAttentionParameters attentionParameters{patchCount, 0.125f, 0, 0};
                     [phase.encoder setBuffer:query offset:0 atIndex:0];
                     [phase.encoder setBuffer:key offset:0 atIndex:1];
                     [phase.encoder setBuffer:value offset:0 atIndex:2];
-                    [phase.encoder setBuffer:offsetBuffer offset:0 atIndex:3];
-                    [phase.encoder setBuffer:attention offset:0 atIndex:4];
-                    bindConstant(phase.encoder, &visionParameters, sizeof(visionParameters), 5);
-                    launch(phase, "wevis_vision_attention_online_bf16",
-                           MTLSizeMake(patchCount, kVisionHeads, 1), MTLSizeMake(32, 1, 1));
+                    [phase.encoder setBuffer:attention offset:0 atIndex:3];
+                    bindConstant(phase.encoder, &attentionParameters, sizeof(attentionParameters), 4);
+                    launch(phase, "wevis_vision_attention_mpp_bf16",
+                           MTLSizeMake((patchCount + 127) / 128, kVisionHeads, 1),
+                           MTLSizeMake(256, 1, 1));
                 }
                 linearWithBias(phase, root + "attn.proj.weight", root + "attn.proj.bias", attention,
                                projected, patchCount, kVisionHidden, kVisionHidden);
@@ -1940,7 +2250,8 @@ struct wevis::WeVisNativeRuntime::Impl {
                 if (deepstackIndex < 3 && block == kDeepstackBlocks[deepstackIndex]) {
                     const std::string merger =
                         std::string(kNameDeepstackMerger) + "." + std::to_string(deepstackIndex);
-                    id<MTLBuffer> output = allocate(mergedBytes);
+                    id<MTLBuffer> output =
+                        pooled("vision.deepstack" + std::to_string(deepstackIndex), mergedBytes);
                     // postShuffleNorm: LayerNorm over 4 * 1024 applied to the merged rows.
                     affineLayerNorm(phase, merger + ".norm.weight", merger + ".norm.bias", current,
                                     mergeNorm, mergedTokens, 4 * kVisionHidden, kLayerNormEpsilon);
@@ -1961,7 +2272,7 @@ struct wevis::WeVisNativeRuntime::Impl {
             }
             // Final merger: not post-shuffle, so the LayerNorm runs over 1024 on the patch rows
             // and 2x2 block-local pairs are then memory-identical to [mergedTokens, 4096].
-            result.merged = allocate(mergedBytes);
+            result.merged = pooled("vision.merged", mergedBytes);
             affineLayerNorm(phase, std::string(kNameFinalMerger) + ".norm.weight",
                             std::string(kNameFinalMerger) + ".norm.bias", current, mergeNorm,
                             patchCount, kVisionHidden, kLayerNormEpsilon);
@@ -1972,15 +2283,26 @@ struct wevis::WeVisNativeRuntime::Impl {
             linearWithBias(phase, std::string(kNameFinalMerger) + ".linear_fc2.weight",
                            std::string(kNameFinalMerger) + ".linear_fc2.bias", mergeActivated,
                            result.merged, mergedTokens, kLanguageHidden, 4 * kVisionHidden);
-            result.gpuMilliseconds = finish(phase, "vision tower");
-
-            for (int tap = 0; tap < 4; ++tap) {
-                const size_t count = static_cast<size_t>(kVisionHidden) * patchCount;
-                result.taps[tap].resize(count);
-                memcpy(result.taps[tap].data(), tapBuffers[tap].contents, count * sizeof(float));
-            }
+            // Committed without a wait: the prefix command buffer is encoded and committed behind
+            // it on the same queue, and completeVision() joins it.
+            result.commandBuffer = commit(phase, "vision tower");
+            for (int tap = 0; tap < 4; ++tap) result.tapBuffers[tap] = tapBuffers[tap];
+            result.patchCount = patchCount;
         }
         return result;
+    }
+
+    // Joins a committed vision tower and copies its taps out. Always waits, so a vision command
+    // buffer is never abandoned, including when the prefix that follows it failed.
+    void completeVision(VisionConditioning &vision) const {
+        if (vision.commandBuffer == nil) return;
+        vision.gpuMilliseconds = join(vision.commandBuffer, "vision tower");
+        vision.commandBuffer = nil;
+        for (int tap = 0; tap < 4; ++tap) {
+            const size_t count = static_cast<size_t>(kVisionHidden) * vision.patchCount;
+            vision.taps[tap].resize(count);
+            memcpy(vision.taps[tap].data(), vision.tapBuffers[tap].contents, count * sizeof(float));
+        }
     }
 
     // ---------------------------------------------------------------------------------
@@ -1989,6 +2311,7 @@ struct wevis::WeVisNativeRuntime::Impl {
     void prepareSession(int capacity) {
         if (capacity < 1) capacity = 1;
         if (sessionKeys != nil && sessionCapacity >= capacity) return;
+        sessionPrefix.clear();
         sessionKeys = [NSMutableArray array];
         sessionValues = [NSMutableArray array];
         for (int layer = 0; layer < kLanguageLayers; ++layer) {
@@ -2053,6 +2376,9 @@ struct wevis::WeVisNativeRuntime::Impl {
     }
 
     void loadPrefixFromEntry(const WeVisImageCacheEntry &entry) const {
+        const std::string identity = entry.key + "#" + entry.prefixIdentity;
+        if (sessionPrefix == identity) return;
+        sessionPrefix.clear();
         const NSUInteger bytes =
             static_cast<NSUInteger>(entry.prefixTokens) * kKeyValueWidth * 2;
         BlitPhase phase = beginBlit();
@@ -2069,6 +2395,7 @@ struct wevis::WeVisNativeRuntime::Impl {
                                      size:bytes];
         }
         finishBlit(phase);
+        sessionPrefix = identity;
     }
 
     // ---------------------------------------------------------------------------------
@@ -2077,7 +2404,7 @@ struct wevis::WeVisNativeRuntime::Impl {
     // ---------------------------------------------------------------------------------
     double buildPrefix(WeVisImageCacheEntry &entry,
                        const std::vector<int32_t> &systemAndVisionStartTokens,
-                       const VisionConditioning &vision) {
+                       VisionConditioning &vision) {
         const int textTokens = static_cast<int>(systemAndVisionStartTokens.size());
         const int mergedHeight = entry.gridHeight / kMergeSize;
         const int mergedWidth = entry.gridWidth / kMergeSize;
@@ -2119,21 +2446,57 @@ struct wevis::WeVisNativeRuntime::Impl {
             [entry.values addObject:allocate(static_cast<size_t>(entry.prefixTokens)
                                              * kKeyValueWidth * 2)];
         }
-        prepareSession(entry.prefixTokens + 1);
+        // Headroom beyond the prefix lets the request that follows reuse the prefix rows already
+        // in the session instead of reallocating the session and copying them back.
+        prepareSession(entry.prefixTokens + kSessionHeadroomRows);
 
-        Phase phase = begin();
-        embedding(phase, tokenBuffer, scratch.a, static_cast<uint32_t>(entry.prefixTokens));
-        scatterText(phase, "imagineer_text_scatter_replace_bf16", scratch.a, vision.merged,
-                    imageRowBuffer, static_cast<uint32_t>(mergedTokens),
-                    static_cast<uint32_t>(entry.prefixTokens));
-        runLayers(phase, scratch, scratch.a, static_cast<uint32_t>(entry.prefixTokens), 0,
-                  static_cast<uint32_t>(entry.prefixTokens), positionBuffer, imageRowBuffer,
-                  static_cast<uint32_t>(mergedTokens), vision.deepstack);
-        const double gpuMilliseconds = finish(phase, "prefix prefill");
-        // Only a prefix whose command buffer completed is copied out; the caller records the
-        // token list identity after this returns, so a cancelled build leaves no usable KV.
-        storePrefixIntoEntry(entry);
-        return gpuMilliseconds;
+        id<MTLCommandBuffer> prefixBuffer = nil;
+        try {
+            Phase phase = begin();
+            embedding(phase, tokenBuffer, scratch.a, static_cast<uint32_t>(entry.prefixTokens));
+            scatterText(phase, "imagineer_text_scatter_replace_bf16", scratch.a, vision.merged,
+                        imageRowBuffer, static_cast<uint32_t>(mergedTokens),
+                        static_cast<uint32_t>(entry.prefixTokens));
+            runLayers(phase, scratch, scratch.a, static_cast<uint32_t>(entry.prefixTokens), 0,
+                      static_cast<uint32_t>(entry.prefixTokens), positionBuffer, imageRowBuffer,
+                      static_cast<uint32_t>(mergedTokens), vision.deepstack);
+            // The entry's own copy of the prefix rows is encoded behind the prefill in the same
+            // command buffer; a cancelled or failed buffer leaves no usable KV because the
+            // caller records the token-list identity only after this returns.
+            [phase.encoder endEncoding];
+            phase.encoder = nil;
+            id<MTLBlitCommandEncoder> blit = [phase.commandBuffer blitCommandEncoder];
+            if (blit == nil) fail("Metal blit encoder creation failed");
+            const NSUInteger bytes = static_cast<NSUInteger>(entry.prefixTokens) * kKeyValueWidth * 2;
+            for (NSUInteger layer = 0; layer < (NSUInteger)kLanguageLayers; ++layer) {
+                [blit copyFromBuffer:sessionKeys[layer] sourceOffset:0 toBuffer:entry.keys[layer]
+                   destinationOffset:0 size:bytes];
+                [blit copyFromBuffer:sessionValues[layer] sourceOffset:0 toBuffer:entry.values[layer]
+                   destinationOffset:0 size:bytes];
+            }
+            [blit endEncoding];
+            prefixBuffer = phase.commandBuffer;
+            phase.commandBuffer = nil;
+            if (cancellationRequested()) {
+                prefixBuffer = nil;
+                fail("cancelled before GPU commit: prefix prefill");
+            }
+            [prefixBuffer commit];
+            const double gpuMilliseconds = join(prefixBuffer, "prefix prefill");
+            prefixBuffer = nil;
+            completeVision(vision);
+            return gpuMilliseconds;
+        } catch (...) {
+            // Never abandon committed GPU work: join both buffers before the failure leaves.
+            if (prefixBuffer != nil && prefixBuffer.status >= MTLCommandBufferStatusCommitted) {
+                [prefixBuffer waitUntilCompleted];
+            }
+            if (vision.commandBuffer != nil) {
+                [vision.commandBuffer waitUntilCompleted];
+                vision.commandBuffer = nil;
+            }
+            throw;
+        }
     }
 
     // ---------------------------------------------------------------------------------
@@ -2222,9 +2585,6 @@ struct wevis::WeVisNativeRuntime::Impl {
         std::vector<uint8_t> resized(static_cast<size_t>(targetWidth) * targetHeight * 3);
         resampleRgbBicubic(image.pixels.data(), image.width, image.height, resized.data(),
                            targetWidth, targetHeight);
-        std::vector<uint8_t> canvas(static_cast<size_t>(kCanvas) * kCanvas * 3);
-        resampleRgbBicubic(image.pixels.data(), image.width, image.height, canvas.data(), kCanvas,
-                           kCanvas);
         const int gridHeight = targetHeight / kPatchSize;
         const int gridWidth = targetWidth / kPatchSize;
         std::vector<uint16_t> patches;
@@ -2238,22 +2598,29 @@ struct wevis::WeVisNativeRuntime::Impl {
                  + std::to_string(patchCount) + " patches, expected "
                  + std::to_string(patchCount * static_cast<size_t>(kPatchVector)));
         }
-        // The resamplers above write interleaved RGB8 rows. The mask decoder consumes
-        // [3 * 1024 * 1024] FP32 in channel-height-width order (wevis_decoder.mm reads channel c at
-        // image + c * 1024 * 1024), so the transpose has to happen here.
+        // The mask decoder's 1024 canvas is a pure CPU product of the decoded pixels. It is built
+        // on another thread while the GPU runs the vision tower and prefix, and joined before the
+        // entry is published. The resampler writes interleaved RGB8 rows; the mask decoder
+        // consumes [3 * 1024 * 1024] FP32 in channel-height-width order (wevis_decoder.mm reads
+        // channel c at image + c * 1024 * 1024), so the transpose happens there too.
         std::vector<float> rgbCanvas(static_cast<size_t>(3) * kCanvas * kCanvas);
-        for (int y = 0; y < kCanvas; ++y) {
-            for (int x = 0; x < kCanvas; ++x) {
-                const size_t pixel = static_cast<size_t>(y) * kCanvas + static_cast<size_t>(x);
-                for (int channel = 0; channel < 3; ++channel) {
-                    rgbCanvas[(static_cast<size_t>(channel) * kCanvas + static_cast<size_t>(y))
-                                  * kCanvas
-                              + static_cast<size_t>(x)] =
-                        static_cast<float>(canvas[pixel * 3 + static_cast<size_t>(channel)])
-                        / 255.0f;
+        auto buildCanvas = [&image, &rgbCanvas]() {
+            std::vector<uint8_t> canvas(static_cast<size_t>(kCanvas) * kCanvas * 3);
+            resampleRgbBicubic(image.pixels.data(), image.width, image.height, canvas.data(), kCanvas,
+                               kCanvas);
+            for (int y = 0; y < kCanvas; ++y) {
+                for (int x = 0; x < kCanvas; ++x) {
+                    const size_t pixel = static_cast<size_t>(y) * kCanvas + static_cast<size_t>(x);
+                    for (int channel = 0; channel < 3; ++channel) {
+                        rgbCanvas[(static_cast<size_t>(channel) * kCanvas + static_cast<size_t>(y))
+                                      * kCanvas
+                                  + static_cast<size_t>(x)] =
+                            static_cast<float>(canvas[pixel * 3 + static_cast<size_t>(channel)])
+                            / 255.0f;
+                    }
                 }
             }
-        }
+        };
         const double decodeMilliseconds = millisecondsSince(start);
 
         WeVisImageCacheEntry entry;
@@ -2268,16 +2635,29 @@ struct wevis::WeVisNativeRuntime::Impl {
         entry.gridHeight = gridHeight;
         entry.gridWidth = gridWidth;
         entry.mergedTokens = gridHeight * gridWidth / (kMergeSize * kMergeSize);
-        entry.rgbCanvas = std::move(rgbCanvas);
         entry.patchWords = std::move(patches);
 
-        VisionConditioning vision = encodeVision(entry.patchWords, gridHeight, gridWidth);
+        std::thread canvasThread(buildCanvas);
+        VisionConditioning vision;
+        double prefixMilliseconds = 0.0;
+        try {
+            vision = encodeVision(entry.patchWords, gridHeight, gridWidth);
+            prefixMilliseconds = buildPrefix(entry, systemAndVisionStartTokens, vision);
+        } catch (...) {
+            if (vision.commandBuffer != nil) [vision.commandBuffer waitUntilCompleted];
+            sessionPrefix.clear();
+            canvasThread.join();
+            throw;
+        }
+        canvasThread.join();
+        entry.rgbCanvas = std::move(rgbCanvas);
         for (int tap = 0; tap < 4; ++tap) entry.taps[tap] = std::move(vision.taps[tap]);
-        const double prefixMilliseconds = buildPrefix(entry, systemAndVisionStartTokens, vision);
         // Recorded only once the prefix command buffer completed and its rows were copied out, so a
         // cancelled or failed build can never be reused.
         entry.prefixIdentity = prefixIdentity;
         entry.stamp = ++cacheStamp;
+        // The session rows [0, prefixTokens) now hold exactly this entry's prefix.
+        sessionPrefix = entry.key + "#" + prefixIdentity;
 
         if (imageCache.size() >= kImageCacheCapacity) {
             size_t oldest = 0;
@@ -2436,33 +2816,6 @@ struct wevis::WeVisNativeRuntime::Impl {
         return run;
     }
 
-    struct DecodeRun {
-        id<MTLBuffer> hidden = nil;
-        std::vector<uint32_t> objectRows;
-    };
-    DecodeRun decodeStep(Phase &phase, LayerScratch &scratch, const WeVisImageCacheEntry &entry,
-                         int32_t token, uint32_t row, id<MTLBuffer> normalized,
-                         id<MTLBuffer> logits) const {
-        id<MTLBuffer> tokenBuffer = allocate(4);
-        *static_cast<uint32_t *>(tokenBuffer.contents) = static_cast<uint32_t>(token);
-        id<MTLBuffer> positionBuffer = allocate(12);
-        uint32_t *positions = static_cast<uint32_t *>(positionBuffer.contents);
-        const int offset = static_cast<int>(row) - entry.prefixTokens;
-        const uint32_t position = static_cast<uint32_t>(entry.prefixNextPosition + offset);
-        positions[0] = position;
-        positions[1] = position;
-        positions[2] = position;
-        embedding(phase, tokenBuffer, scratch.a, 1);
-        DecodeRun run;
-        run.hidden = runLayers(phase, scratch, scratch.a, 1, row, row + 1, positionBuffer, nil, 0,
-                               nil);
-        rmsNorm(phase, kNameLanguageNorm, run.hidden, 0, normalized, 1, kLanguageHidden,
-                kRmsEpsilon);
-        lmHead(phase, normalized, logits, 1, 0);
-        if (token == kObjToken) run.objectRows.push_back(0);
-        return run;
-    }
-
     // `obj_states` receives one [2048] FP32 pre-final-RMSNorm row per consumed <OBJ>.
     // `rows` are rows of a decode step, i.e. tokens this engine generated itself and has just fed
     // back into the model. A <OBJ> in a caller-supplied prompt is a marker, not a capture point.
@@ -2478,6 +2831,100 @@ struct wevis::WeVisNativeRuntime::Impl {
                                          + static_cast<size_t>(column)]);
             }
         }
+    }
+
+    // Exact greedy selection over a full logits row without copying it. The GPU returns, per
+    // row, the best raw logit among ids outside `union` (every id seen or drafted in this request)
+    // and the raw logits of the union ids; the host applies the released repetition penalty to
+    // the seen ids and finishes the comparison. Ties keep the lowest id, sampleGreedy's rule.
+    struct GreedySelector {
+        const Impl &impl;
+        const SeenTokens &seen;
+        float penalty;
+        bool exemptCoordinates;
+        std::vector<int32_t> ids;       // sorted union
+        std::vector<int32_t> published; // the ids the last encoded selection gathers, in order
+        uint32_t *bits;
+
+        GreedySelector(const Impl &owner, const SeenTokens &seenTokens, float repetitionPenalty,
+                       bool exempt)
+            : impl(owner), seen(seenTokens), penalty(repetitionPenalty), exemptCoordinates(exempt) {
+            bits = static_cast<uint32_t *>(impl.dec.excluded.contents);
+            memset(bits, 0, static_cast<size_t>((kVocabulary + 31) / 32) * 4);
+            for (int32_t token : seen.order) add(token);
+        }
+
+        void add(int32_t token) {
+            if (token < 0 || token >= kVocabulary) fail("token id outside the vocabulary");
+            uint32_t &word = bits[token >> 5];
+            const uint32_t bit = 1u << (token & 31);
+            if ((word & bit) != 0u) return;
+            word |= bit;
+            ids.insert(std::upper_bound(ids.begin(), ids.end(), token), token);
+            if (ids.size() > static_cast<size_t>(kMaxGatherIds)) fail("too many distinct request tokens");
+        }
+
+        uint32_t publish() {
+            published = ids;
+            uint32_t *out = static_cast<uint32_t *>(impl.dec.gatherIds.contents);
+            for (size_t index = 0; index < published.size(); ++index) {
+                out[index] = static_cast<uint32_t>(published[index]);
+            }
+            return static_cast<uint32_t>(published.size());
+        }
+
+        int32_t pick(uint32_t row) const {
+            const WeVisSelectResult &result =
+                static_cast<const WeVisSelectResult *>(impl.dec.selected.contents)[row];
+            if (result.nonfinite != 0u) fail("nonfinite raw generation logit");
+            float bestValue = result.value;
+            uint32_t bestToken = result.token;
+            const float *gathered =
+                static_cast<const float *>(impl.dec.gathered.contents) + static_cast<size_t>(row) * published.size();
+            for (size_t index = 0; index < published.size(); ++index) {
+                const int32_t token = published[index];
+                float value = gathered[index];
+                const bool exempt = exemptCoordinates && token >= kCoordBaseToken && token <= kLastSpecialToken;
+                if (seen.seen[static_cast<size_t>(token)] != 0 && !exempt) {
+                    value = value < 0.0f ? value * penalty : value / penalty;
+                    if (!std::isfinite(value)) fail("nonfinite penalized generation logit at " + std::to_string(token));
+                }
+                if (value > bestValue || (value == bestValue && static_cast<uint32_t>(token) < bestToken)) {
+                    bestValue = value;
+                    bestToken = static_cast<uint32_t>(token);
+                }
+            }
+            if (bestToken >= static_cast<uint32_t>(kVocabulary)) fail("greedy selection found no token");
+            return static_cast<int32_t>(bestToken);
+        }
+    };
+
+    // Draft for the next pass: the caller's expected answer head while the output still follows
+    // it, otherwise the closing structure of a complete box or point. A draft never changes what
+    // is emitted; it only lets one pass confirm several tokens.
+    static std::vector<int32_t> proposeDraft(const std::vector<int32_t> &generated,
+                                             const std::vector<int32_t> &answer) {
+        const size_t count = generated.size();
+        if (count > 0 && count < answer.size()
+            && std::equal(generated.begin(), generated.end(), answer.begin())) {
+            return std::vector<int32_t>(answer.begin() + static_cast<long>(count), answer.end());
+        }
+        if (count == 0) return {};
+        const int32_t last = generated.back();
+        if (last == kBoxEndToken || last == kPointEndToken) return {kImEndToken};
+        size_t coordinates = 0;
+        while (coordinates < count) {
+            const int32_t token = generated[count - 1 - coordinates];
+            if (token < kCoordBaseToken || token >= kCoordBaseToken + kCoordTokenCount) break;
+            ++coordinates;
+        }
+        if (coordinates == 4 && count >= 5 && generated[count - 5] == kBoxToken) {
+            return {kBoxEndToken, kImEndToken};
+        }
+        if (coordinates == 2 && count >= 3 && generated[count - 3] == kPointToken) {
+            return {kPointEndToken, kImEndToken};
+        }
+        return {};
     }
 
     static void stripLeadingVisionEnd(const std::vector<int32_t> &tokens,
@@ -2545,6 +2992,7 @@ bool wevis::WeVisNativeRuntime::load(const std::string &modelSafetensorsPath,
             const Clock::time_point start = Clock::now();
             impl_->loaded = false;
             impl_->imageCache.clear();
+            impl_->sessionPrefix.clear();
             impl_->sessionKeys = nil;
             impl_->sessionValues = nil;
             impl_->sessionCapacity = 0;
@@ -2554,11 +3002,18 @@ bool wevis::WeVisNativeRuntime::load(const std::string &modelSafetensorsPath,
             // cancellation flag stops it before the next expensive phase starts.
             impl_->throwIfCancelled("session load start");
             impl_->openDevice(metallibPath);
+            const double deviceMilliseconds = millisecondsSince(start);
             impl_->throwIfCancelled("model weights");
             impl_->openWeights(modelSafetensorsPath, verifyDigests);
+            const double weightsMilliseconds = millisecondsSince(start) - deviceMilliseconds;
             impl_->throwIfCancelled("mask decoder");
             std::string decoderError;
-            if (!impl_->decoder.load(decoderSafetensorsPath, impl_->cancellation, decoderError)) {
+            const bool decoderLoaded =
+                impl_->decoder.load(decoderSafetensorsPath, impl_->cancellation, decoderError);
+            fprintf(stderr, "WEVIS_LOAD_PHASES device_and_pipelines_ms=%.1f weights_map_and_sha256_ms=%.1f decoder_ms=%.1f\n",
+                    deviceMilliseconds, weightsMilliseconds,
+                    millisecondsSince(start) - deviceMilliseconds - weightsMilliseconds);
+            if (!decoderLoaded) {
                 // A cancelled decoder load keeps its own wording instead of being decorated with
                 // a path that suggests a decoder defect; a real decoder failure is reported as is.
                 if (decoderError.rfind("cancelled", 0) == 0) {
@@ -2616,7 +3071,10 @@ void wevis::WeVisNativeRuntime::set_cancellation_flag(const std::atomic<bool> *f
 }
 
 void wevis::WeVisNativeRuntime::clear_cache() {
-    if (impl_ != nullptr) impl_->imageCache.clear();
+    if (impl_ != nullptr) {
+        impl_->imageCache.clear();
+        impl_->sessionPrefix.clear();
+    }
 }
 
 bool wevis::WeVisNativeRuntime::generate(
@@ -2653,67 +3111,110 @@ bool wevis::WeVisNativeRuntime::generate(
             impl_->prepareSession(entry.prefixTokens + static_cast<int>(needed));
             impl_->requireSessionCapacity(entry, needed);
             impl_->loadPrefixFromEntry(entry);
+            impl_->prepareDecodeBuffers();
 
             Impl::LayerScratch scratch = impl_->allocateLayerScratch(
                 static_cast<uint32_t>(std::max<size_t>(suffixTokens.size(), 1)));
-            id<MTLBuffer> normalized = impl_->allocate(static_cast<size_t>(kLanguageHidden) * 2);
-            id<MTLBuffer> logits = impl_->allocate(static_cast<size_t>(kVocabulary) * sizeof(float));
-            std::vector<float> hostLogits(static_cast<size_t>(kVocabulary), 0.0f);
             SeenTokens seen(kVocabulary);
             impl_->observePrefixContext(entry, system_and_vision_start_tokens, seen);
             for (int32_t token : suffixTokens) seen.observe(token);
+            Impl::GreedySelector selector(*impl_, seen, opts.repetition_penalty,
+                                          opts.exempt_coord_penalty);
 
             double suffixMilliseconds = 0.0;
             {
                 Impl::Phase phase = impl_->begin();
                 Impl::SuffixRun run = impl_->prefillSuffix(phase, scratch, entry, suffixTokens);
-                impl_->rmsNorm(phase, kNameLanguageNorm, run.hidden, run.rows - 1, normalized, 1,
+                impl_->rmsNorm(phase, kNameLanguageNorm, run.hidden, run.rows - 1, impl_->dec.norm, 1,
                                kLanguageHidden, kRmsEpsilon);
-                impl_->lmHead(phase, normalized, logits, 1, 0);
+                impl_->lmHead(phase, impl_->dec.norm, impl_->dec.logits, 1, 0);
+                impl_->encodeSelect(phase, 1, selector.publish());
                 // suffix_prefill_ms is the GPU span of this one command buffer; the host work of
-                // building it and of the sampling is not folded into it.
+                // building it and of the selection is not folded into it.
                 suffixMilliseconds = impl_->finish(phase, "suffix prefill");
             }
             // No <OBJ> capture here: every row of the prompt suffix was written by the caller, and
-            // a prompt marker is not a state the mask decoder may consume. Only the decode loop
-            // below, whose tokens this loop generated itself, captures object states.
+            // a prompt marker is not a state the mask decoder may consume. Only rows fed with
+            // tokens this loop generated itself capture object states.
             out.suffix_prefill_ms = suffixMilliseconds;
-            memcpy(hostLogits.data(), logits.contents, hostLogits.size() * sizeof(float));
 
+            // Greedy decoding in passes. A pass feeds the last generated token plus an optional
+            // teacher-forced draft (the caller's expected answer head, then the box/point
+            // closing structure) and keeps the longest draft prefix the model itself selects.
+            // Every row's logits equal a one-row pass at that position (see wevis_gemv_rows), and
+            // each row is selected with exactly the tokens seen before it, so the emitted ids are
+            // the ids sequential greedy decoding emits; a rejected draft only costs its rows.
+            const bool drafting = getenv("WEVIS_NO_DRAFT") == nullptr;
+            const Clock::time_point decodeStart = Clock::now();
             const uint32_t suffixRows = static_cast<uint32_t>(suffixTokens.size());
+            uint32_t nextRow = static_cast<uint32_t>(entry.prefixTokens) + suffixRows;
             int produced = 0;
-            for (;;) {
-                impl_->throwIfCancelled("before decode step");
-                const int32_t token = sampleGreedy(hostLogits.data(), kVocabulary, seen,
-                                                   opts.repetition_penalty,
-                                                   opts.exempt_coord_penalty);
+            bool stop = false;
+            auto emit = [&](int32_t token) {
                 out.generated_token_ids.push_back(token);
                 seen.observe(token);
+                selector.add(token);
                 ++produced;
                 if (token == kImEndToken || token == kEndOfTextToken) {
                     // The raw stream keeps the stop token as its last element; a caller that needs
                     // the legacy stream strips it and reports the raw ids separately.
                     out.stopped_on_eos = true;
-                    break;
-                }
-                if (produced >= opts.max_new_tokens) {
+                    stop = true;
+                } else if (produced >= opts.max_new_tokens) {
                     out.budget_exhausted = true;
+                    stop = true;
+                }
+            };
+            int32_t token = selector.pick(0);
+            emit(token);
+            std::vector<int32_t> inputs;
+            while (!stop) {
+                impl_->throwIfCancelled("before decode step");
+                inputs.assign(1, token);
+                if (drafting) {
+                    const std::vector<int32_t> draft =
+                        Impl::proposeDraft(out.generated_token_ids, opts.draft_tokens);
+                    const size_t room = std::min<size_t>(kMaxDecodeRows - 1,
+                                                         static_cast<size_t>(opts.max_new_tokens - produced));
+                    for (size_t index = 0; index < draft.size() && index < room; ++index) {
+                        inputs.push_back(draft[index]);
+                        selector.add(draft[index]);
+                    }
+                }
+                const uint32_t rows = static_cast<uint32_t>(inputs.size());
+                uint32_t *tokenWords = static_cast<uint32_t *>(impl_->dec.tokens.contents);
+                uint32_t *positionWords = static_cast<uint32_t *>(impl_->dec.positions.contents);
+                for (uint32_t row = 0; row < rows; ++row) {
+                    tokenWords[row] = static_cast<uint32_t>(inputs[row]);
+                    const int offset = static_cast<int>(nextRow + row) - entry.prefixTokens;
+                    const uint32_t position = static_cast<uint32_t>(entry.prefixNextPosition + offset);
+                    positionWords[row * 3] = position;
+                    positionWords[row * 3 + 1] = position;
+                    positionWords[row * 3 + 2] = position;
+                }
+                Impl::Phase phase = impl_->begin();
+                impl_->encodeDecodeRows(phase, rows, nextRow, selector.publish());
+                out.decode_ms += impl_->finish(phase, "decode step");
+                ++out.decode_passes;
+                for (uint32_t row = 0; row < rows; ++row) {
+                    // inputs[row] is a generated token: row 0 always, a draft row only once the
+                    // model selected that same token at the row before it.
+                    if (opts.capture_obj_states && inputs[row] == kObjToken) {
+                        impl_->captureObjectRows(impl_->dec.hidden, {row}, out.obj_states);
+                    }
+                    const int32_t next = selector.pick(row);
+                    emit(next);
+                    if (stop) break;
+                    if (row + 1 < rows && inputs[row + 1] == next) {
+                        ++out.draft_tokens_accepted;
+                        continue;
+                    }
+                    token = next;
+                    nextRow += row + 1;
                     break;
                 }
-                const uint32_t row =
-                    static_cast<uint32_t>(entry.prefixTokens) + suffixRows
-                    + static_cast<uint32_t>(produced - 1);
-                Impl::Phase phase = impl_->begin();
-                Impl::DecodeRun run =
-                    impl_->decodeStep(phase, scratch, entry, token, row, normalized, logits);
-                out.decode_ms += impl_->finish(phase, "decode step");
-                if (opts.capture_obj_states) {
-                    // `token` is a token this loop generated and has now consumed, so a <OBJ> here
-                    // is the model's own marker.
-                    impl_->captureObjectRows(run.hidden, run.objectRows, out.obj_states);
-                }
-                memcpy(hostLogits.data(), logits.contents, hostLogits.size() * sizeof(float));
             }
+            out.decode_wall_ms = millisecondsSince(decodeStart);
             out.n_obj = static_cast<int>(out.obj_states.size() / kLanguageHidden);
             out.total_ms = millisecondsSince(totalStart);
             return true;
@@ -3328,7 +3829,7 @@ bool wevis::WeVisNativeRuntime::score_candidate_likelihood_one_forward(
     // the head rows form a causal chain and each candidate contributes three scored depths of
     // coordinate tokens, with rows shared whenever two paths agree on both their parent row and
     // their token. One masked attention dispatch per layer replaces the causal one
-    // (wevis_tree_gqa_attention_bf16): a row sees the cached prefix plus its own ancestors only, so
+    // (wevis_decode_attention_partial_bf16 with its tree mask): a row sees the cached prefix plus its own ancestors only, so
     // candidates cannot read each other and the result is what separate forwards would produce,
     // without a repeated prefix prefill.
     //

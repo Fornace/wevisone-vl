@@ -34,6 +34,9 @@ struct GenerateOptions {
     float repetition_penalty = 1.05f;
     bool exempt_coord_penalty = true;
     bool capture_obj_states = true;
+    // Optional expected answer head (for example the tokens of "<ref>{select}</ref><box>").
+    // It is only a draft verified by the model's own greedy choices; it never changes the output.
+    std::vector<int32_t> draft_tokens;
 };
 
 struct GenerateOutput {
@@ -50,7 +53,10 @@ struct GenerateOutput {
     int n_obj = 0;
     std::vector<float> obj_states;
     double suffix_prefill_ms = 0.0;
-    double decode_ms = 0.0;
+    double decode_ms = 0.0;      // GPU time of the decode passes
+    double decode_wall_ms = 0.0; // host wall time of the whole decode loop
+    int decode_passes = 0;
+    int draft_tokens_accepted = 0;
     double total_ms = 0.0;
 };
 

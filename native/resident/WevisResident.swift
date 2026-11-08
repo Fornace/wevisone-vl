@@ -242,15 +242,19 @@ final class WevisResident: @unchecked Sendable {
         }
         let needsMasks = task == "segmentation" || task == "matting"
         guard !needsMasks || snap.decoderURL != nil else { throw WevisError("unavailable", "This reference has no WeVis mask decoder") }
+        // The released answer head echoes the selector; the runtime verifies it as a draft.
+        let draft = select.isEmpty ? [] : try tok.encode("<ref>\(select)</ref><box>").map(Int32.init)
         var native = wevis_generate_result()
         var error = [CChar](repeating: 0, count: 2048)
         let ok = data.withUnsafeBytes { bytes in
             prefixTokens.withUnsafeBufferPointer { prefix in
                 suffix.withUnsafeBufferPointer { suffix in
-                    wevis_session_generate(sess, bytes.bindMemory(to: UInt8.self).baseAddress, data.count,
-                        prefix.baseAddress, prefix.count, suffix.baseAddress, suffix.count,
-                        gen.min_pixels, maxPixels, maxTokens, gen.repetition_penalty, exempt, needsMasks,
-                        &native, &error, error.count)
+                    draft.withUnsafeBufferPointer { draft in
+                        wevis_session_generate(sess, bytes.bindMemory(to: UInt8.self).baseAddress, data.count,
+                            prefix.baseAddress, prefix.count, suffix.baseAddress, suffix.count,
+                            gen.min_pixels, maxPixels, maxTokens, gen.repetition_penalty, exempt, needsMasks,
+                            draft.baseAddress, draft.count, &native, &error, error.count)
+                    }
                 }
             }
         }
@@ -344,7 +348,9 @@ final class WevisResident: @unchecked Sendable {
             "timing": ["request_wall_ms": elapsed(start), "runtime_ms": native.total_ms,
                        "loaded_session_ms": wevis_session_load_ms(sess), "decode_image_ms": native.prefix.decode_image_ms,
                        "vision_encode_ms": native.prefix.vision_encode_ms, "prefix_prefill_ms": native.prefix.prefix_prefill_ms,
-                       "suffix_prefill_ms": native.suffix_prefill_ms, "decode_ms": native.decode_ms, "decoder_ms": decoderMS]]
+                       "suffix_prefill_ms": native.suffix_prefill_ms, "decode_ms": native.decode_ms,
+                       "decode_wall_ms": native.decode_wall_ms, "decode_passes": Int(native.decode_passes),
+                       "draft_tokens_accepted": Int(native.draft_tokens_accepted), "decoder_ms": decoderMS]]
     }
 
     private func primary(_ shape: WevisShape, width: Int, height: Int) -> [String: Any] {

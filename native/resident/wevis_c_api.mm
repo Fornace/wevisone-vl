@@ -431,6 +431,10 @@ bool wevis_session_generate(
     float repetition_penalty,
     bool exempt_coord_penalty,
     bool capture_obj_states,
+    // Optional expected answer head, verified by the model's own greedy choices. It never changes
+    // the emitted ids; it only lets one decode pass confirm several of them. May be null with 0.
+    const int32_t * draft_tokens,
+    size_t n_draft_tokens,
     wevis_generate_result * out_result,
     char * error_buf,
     size_t error_cap
@@ -448,6 +452,11 @@ bool wevis_session_generate(
         std::string error;
         std::vector<int32_t> sys_tokens;
         std::vector<int32_t> task_tokens;
+        std::vector<int32_t> draft;
+        if (!copy_tokens(draft_tokens, n_draft_tokens, "draft_tokens", draft, error)) {
+            copy_error(error, error_buf, error_cap);
+            return false;
+        }
         if (!validate_image(image_bytes, image_len, error)
             || !validate_pixel_budget(min_pixels, max_pixels, error)
             || !copy_tokens(sys_vis_start_tokens, n_sys_vis_start, "sys_vis_start_tokens",
@@ -464,6 +473,7 @@ bool wevis_session_generate(
         options.repetition_penalty = repetition_penalty;
         options.exempt_coord_penalty = exempt_coord_penalty;
         options.capture_obj_states = capture_obj_states;
+        options.draft_tokens = std::move(draft);
 
         wevis::GenerateOutput out;
         if (!session->runtime.generate(image_bytes, image_len, sys_tokens, task_tokens, options,
@@ -527,6 +537,9 @@ bool wevis_session_generate(
         result.obj_states = state_buffer.release();
         result.suffix_prefill_ms = out.suffix_prefill_ms;
         result.decode_ms = out.decode_ms;
+        result.decode_wall_ms = out.decode_wall_ms;
+        result.decode_passes = out.decode_passes;
+        result.draft_tokens_accepted = out.draft_tokens_accepted;
         result.total_ms = out.total_ms;
         *out_result = result;
         return true;
