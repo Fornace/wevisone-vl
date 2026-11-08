@@ -9,14 +9,19 @@
 //   * "<media marker><prompt>" user turn, generation prompt appended
 //   * referring prompt family from the checkpoint release
 //   * greedy decode with repetition penalty 1.05 over the ids seen so far
-//   * <ref>..</ref><box><x1><y1><x2><y2></box>, bins 0..1000 of the image the model saw
-//   * vision budget min_pixels 16384 / max_pixels 524288
+//   * <ref>..</ref><box><x1><y1><x2><y2></box>, bins 0..1000 of the image the model saw,
+//     read back as bin / 1000 * source size (the released parser's rule)
+//   * released preprocessing: resize to the patch-aligned target for the pixel budget
+//     and do not pad (processor_config.json resample 3, Qwen2VLImageProcessor)
+//   * an absent target is a normal answer (result.found false), not a failure
 //
 // Two metadata sources, and only these:
 //   * generation.json (canonical, released): temperature, do_sample, repetition_penalty,
-//     min_pixels, max_pixels. The producer never keeps a private copy of these.
+//     min_pixels, max_pixels, and max_new_tokens when the checkpoint sets one. The producer
+//     never keeps a private copy of these. processor_config.json image_processor.size is the
+//     model's own preprocessing budget and outranks the generation.json pixel numbers.
 //   * native.json (producer contract): weights, tokenizer/processor identities, prompt,
-//     decode budget, runtime pin and the runtime closure manifest. Overlapping keys are
+//     stop tokens, runtime pin and the runtime closure manifest. Overlapping keys are
 //     compared and a difference is a hard error, never a silent reinterpretation.
 //
 // Contract: native/README.md. Machine JSON on stdout, logs on stderr, nonzero on failure.
@@ -473,9 +478,13 @@ struct ModelRef {
     double repetition_penalty = 1.05;
     int min_pixels = 16384;
     int max_pixels = 524288;
+    std::string pixel_budget_source = "generation.json";
+
+    // decode budget: generation.json when it sets one, otherwise the released default
+    int max_new_tokens = 4096;
+    std::string max_new_tokens_source = "released default (engine.py generate_text)";
 
     // native.json producer contract
-    int max_new_tokens = 64;
     int patch_size = 16;
     int spatial_merge_size = 2;
     std::string seg_token = "<OBJ>";
@@ -667,7 +676,6 @@ void load_model_ref(const std::string & dir_in, ModelRef & ref) {
         ref.default_task = v->str_or("default_task", ref.default_task);
     }
     if (const JValue * v = native.find("decode")) {
-        ref.max_new_tokens = (int) v->num_or("max_new_tokens", ref.max_new_tokens);
         if (const JValue * stops = v->find("stop_token_ids")) {
             std::vector<int> ids;
             for (const JValue & e : stops->arr) {
@@ -730,6 +738,10 @@ void load_model_ref(const std::string & dir_in, ModelRef & ref) {
     ref.repetition_penalty = require_number("repetition_penalty");
     ref.min_pixels = (int) require_number("min_pixels");
     ref.max_pixels = (int) require_number("max_pixels");
+    if (const JValue * v = generation.find("max_new_tokens"); v && v->kind == JValue::NUM && v->n > 0) {
+        ref.max_new_tokens = (int) v->n;
+        ref.max_new_tokens_source = "generation.json";
+    }
     const JValue * do_sample = generation.find("do_sample");
     if (!do_sample || do_sample->kind != JValue::BOOL) {
         fail(3, "config_missing", "generation.json has no boolean \"do_sample\"");
@@ -785,7 +797,8 @@ void load_model_ref(const std::string & dir_in, ModelRef & ref) {
         const JValue * t = legacy_generation->find("max_new_tokens");
         if (t && t->kind == JValue::NUM && (int) t->n != ref.max_new_tokens) {
             fail(3, "config_conflict",
-                 "native.json generation.max_new_tokens differs from native.json decode.max_new_tokens");
+                 "native.json generation.max_new_tokens differs from the decode budget " +
+                     std::to_string(ref.max_new_tokens) + " taken from " + ref.max_new_tokens_source);
         }
     }
     if (legacy_vision) {
@@ -817,6 +830,19 @@ void load_model_ref(const std::string & dir_in, ModelRef & ref) {
             };
             check_processor_int("patch_size", ref.patch_size);
             check_processor_int("merge_size", ref.spatial_merge_size);
+            // The model's own preprocessor limits. In Qwen2VLImageProcessor `size` holds total
+            // pixel counts: shortest_edge is min_pixels and longest_edge is max_pixels. They are
+            // the checkpoint's own ceiling, so they outrank the Fornace generation.json budget.
+            const JValue * size = image_processor->find("size");
+            if (size && size->kind == JValue::OBJ) {
+                const int proc_min = (int) size->num_or("shortest_edge", 0);
+                const int proc_max = (int) size->num_or("longest_edge", 0);
+                if (proc_min > 0 && proc_max >= proc_min) {
+                    ref.min_pixels = proc_min;
+                    ref.max_pixels = proc_max;
+                    ref.pixel_budget_source = "processor_config.json image_processor.size";
+                }
+            }
         }
     }
 
@@ -846,7 +872,7 @@ void load_model_ref(const std::string & dir_in, ModelRef & ref) {
         fail(3, "config_conflict", "native.json processor patch and merge sizes must be positive");
     }
     if (ref.max_new_tokens <= 0) {
-        fail(3, "config_conflict", "native.json decode.max_new_tokens must be positive");
+        fail(3, "config_conflict", "the decode budget must be positive");
     }
     const long long pixels_per_token =
         (long long) ref.patch_size * ref.spatial_merge_size * ref.patch_size * ref.spatial_merge_size;
@@ -1132,6 +1158,29 @@ struct ParsedShape {
     std::vector<double> px;
 };
 
+// The released checkpoint states an absent target with a word inside the shape tag, for
+// example <ref>a yellow school bus</ref><box>none</box>. That is an explicit negative
+// answer, not a malformed box: any other tag body without coordinates stays an error.
+struct Absence {
+    std::string form;
+    std::string ref;
+};
+
+std::string lowercase_copy(const std::string & s) {
+    std::string out = strip_copy(s);
+    for (char & c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = (char) (c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
+bool absent_form_of(const std::string & body, std::string & form) {
+    form = lowercase_copy(body);
+    return form == "none" || form == "null";
+}
+
 std::vector<int> bins_in(const std::string & body) {
     std::vector<int> out;
     size_t i = 0;
@@ -1173,8 +1222,10 @@ std::vector<std::string> split_commas(const std::string & body) {
     return out;
 }
 
-// Coordinates are bins 0..1000 of the image the model saw:
-//   pixel = bin / 1000 * width (or height), as in the released parser.
+// Coordinates are bins 0..1000 of the normalized image the model saw:
+//   pixel = bin / 1000 * source width (or height), as in the released parser
+//   (evaluation/utils/parser.py). The model's input is an aspect-preserving resize of the
+//   source, so this normalized space is the source's and no offset term is needed.
 std::vector<double> bins_to_px(const std::vector<int> & bins, int width, int height) {
     std::vector<double> px;
     for (size_t k = 0; k + 1 < bins.size(); k += 2) {
@@ -1185,7 +1236,7 @@ std::vector<double> bins_to_px(const std::vector<int> & bins, int width, int hei
 }
 
 void parse_shapes(const std::string & response_in, int width, int height,
-                  std::vector<ParsedShape> & out, std::string & method) {
+                  std::vector<ParsedShape> & out, std::string & method, Absence & absence) {
     std::string text = response_in;
     const size_t stop_a = text.find("<|im_end|>");
     if (stop_a != std::string::npos) {
@@ -1200,6 +1251,14 @@ void parse_shapes(const std::string & response_in, int width, int height,
         const std::string body = text.substr(body_b, body_e - body_b);
         for (const std::string & segment : split_commas(body)) {
             const std::vector<int> values = bins_in(segment);
+            if (values.empty()) {
+                std::string form;
+                if (absent_form_of(segment, form) && absence.form.empty()) {
+                    absence.form = form;
+                    absence.ref = ref;
+                }
+                continue;
+            }
             const size_t step = (kind == "point") ? 2 : 4;
             for (size_t k = 0; k + step <= values.size(); k += step) {
                 bool in_range = true;
@@ -1287,6 +1346,227 @@ void parse_shapes(const std::string & response_in, int width, int height,
     }
     method = "none";
 }
+
+// ---------------------------------------------------------------------------
+// image preprocessing
+//
+// The released processor resizes the source to the patch-aligned target for the pixel
+// budget and does not pad it. llama.cpp's dyn_size preprocessor fits the image inside
+// that same target but letterboxes the remainder (clip-model.h defaults to PAD_CEIL), so
+// the model would see content smaller than its canvas with an offset. The producer
+// therefore applies the released resize itself and hands mtmd a bitmap that already has
+// the target size; mtmd_image_preprocessor_dyn_size recomputes the same target from those
+// dimensions and img_tool::resize copies the buffer unchanged, so no padding is applied
+// and no second resample changes the pixels.
+// ---------------------------------------------------------------------------
+
+struct TargetSize {
+    int width = 0;
+    int height = 0;
+};
+
+// Python's round() on a float is ties-to-even, which is also the default rounding mode
+// std::nearbyint follows. transformers' smart_resize rounds the edges this way, so an
+// edge that lands exactly between two alignments must not round away from zero.
+int round_ties_even(double v) {
+    return (int) std::nearbyint(v);
+}
+
+// transformers' smart_resize, as used by the Qwen3-VL image processor: align both edges to
+// the patch grid, then fit the pixel budget by scaling both edges by the same factor.
+TargetSize smart_resize(int width, int height, int align, int min_pixels, int max_pixels) {
+    if (width <= 0 || height <= 0 || align <= 0) {
+        return {0, 0};
+    }
+    const double f = (double) align;
+    int w_bar = std::max(align, (int) (round_ties_even(width / f) * f));
+    int h_bar = std::max(align, (int) (round_ties_even(height / f) * f));
+    const long long area = (long long) h_bar * w_bar;
+    if (max_pixels > 0 && area > max_pixels) {
+        const double beta = std::sqrt((double) height * (double) width / (double) max_pixels);
+        h_bar = std::max(align, (int) (std::floor(height / beta / f) * f));
+        w_bar = std::max(align, (int) (std::floor(width / beta / f) * f));
+    } else if (min_pixels > 0 && area < min_pixels) {
+        const double beta = std::sqrt((double) min_pixels / ((double) height * (double) width));
+        h_bar = (int) (std::ceil(height * beta / f) * f);
+        w_bar = (int) (std::ceil(width * beta / f) * f);
+    }
+    return {w_bar, h_bar};
+}
+
+// Pillow's bicubic kernel (a = -0.5, support 2). The released processor resamples with
+// PIL.Image.BICUBIC, so the coefficients and the pixel-centre sampling below match it.
+double bicubic_weight(double x) {
+    const double a = -0.5;
+    x = std::fabs(x);
+    if (x < 1.0) {
+        return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+    }
+    if (x < 2.0) {
+        return (((x - 5.0) * x + 8.0) * x - 4.0) * a;
+    }
+    return 0.0;
+}
+
+// One resampling axis: for every output index, the first contributing input index, how
+// many inputs contribute and their normalised weights.
+struct ResampleAxis {
+    int ksize = 0;
+    std::vector<int> first;
+    std::vector<int> count;
+    std::vector<double> weights;
+};
+
+ResampleAxis plan_axis(int in, int out) {
+    ResampleAxis plan;
+    double filterscale = (double) in / (double) out;
+    if (filterscale < 1.0) {
+        filterscale = 1.0;
+    }
+    const double support = 2.0 * filterscale;
+    plan.ksize = (int) std::ceil(support) * 2 + 1;
+    plan.first.assign((size_t) out, 0);
+    plan.count.assign((size_t) out, 0);
+    plan.weights.assign((size_t) out * (size_t) plan.ksize, 0.0);
+    for (int i = 0; i < out; ++i) {
+        const double center = (i + 0.5) * filterscale;
+        const double ss = 1.0 / filterscale;
+        int xmin = (int) (center - support + 0.5);
+        if (xmin < 0) {
+            xmin = 0;
+        }
+        int xmax = (int) (center + support + 0.5);
+        if (xmax > in) {
+            xmax = in;
+        }
+        xmax -= xmin;
+        double * weights = &plan.weights[(size_t) i * (size_t) plan.ksize];
+        double sum = 0.0;
+        for (int k = 0; k < xmax; ++k) {
+            const double w = bicubic_weight((k + xmin - center + 0.5) * ss);
+            weights[k] = w;
+            sum += w;
+        }
+        if (sum != 0.0) {
+            for (int k = 0; k < xmax; ++k) {
+                weights[k] /= sum;
+            }
+        }
+        plan.first[i] = xmin;
+        plan.count[i] = xmax;
+    }
+    return plan;
+}
+
+unsigned char clip_u8(double v) {
+    if (v <= 0.0) {
+        return 0;
+    }
+    if (v >= 255.0) {
+        return 255;
+    }
+    return (unsigned char) std::lround(v);
+}
+
+// Separable bicubic resize of an interleaved RGB buffer with per-pass clipping, as Pillow
+// does. Only the axes that change size are resampled.
+void resize_bicubic_rgb(const unsigned char * src, int sw, int sh,
+                        unsigned char * dst, int dw, int dh) {
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) {
+        return;
+    }
+    const size_t row_mid = (size_t) dw * 3;
+    const bool horizontal = dw != sw;
+    const bool vertical = dh != sh;
+
+    // Horizontal pass, or a straight view of the source when the width is unchanged.
+    std::vector<unsigned char> intermediate;
+    const unsigned char * mid = src;
+    if (horizontal) {
+        const ResampleAxis plan = plan_axis(sw, dw);
+        intermediate.assign(row_mid * (size_t) sh, 0);
+        for (int y = 0; y < sh; ++y) {
+            const unsigned char * in_row = src + (size_t) y * (size_t) sw * 3;
+            unsigned char * out_row = intermediate.data() + (size_t) y * row_mid;
+            for (int x = 0; x < dw; ++x) {
+                const double * w = &plan.weights[(size_t) x * (size_t) plan.ksize];
+                const int first = plan.first[x];
+                double acc[3] = {0.0, 0.0, 0.0};
+                for (int k = 0; k < plan.count[x]; ++k) {
+                    const unsigned char * p = in_row + (size_t) (first + k) * 3;
+                    acc[0] += w[k] * p[0];
+                    acc[1] += w[k] * p[1];
+                    acc[2] += w[k] * p[2];
+                }
+                out_row[(size_t) x * 3 + 0] = clip_u8(acc[0]);
+                out_row[(size_t) x * 3 + 1] = clip_u8(acc[1]);
+                out_row[(size_t) x * 3 + 2] = clip_u8(acc[2]);
+            }
+        }
+        mid = intermediate.data();
+    }
+
+    if (!vertical) {
+        if (mid != dst) {
+            std::memcpy(dst, mid, row_mid * (size_t) sh);
+        }
+        return;
+    }
+
+    const ResampleAxis plan = plan_axis(sh, dh);
+    for (int y = 0; y < dh; ++y) {
+        const double * w = &plan.weights[(size_t) y * (size_t) plan.ksize];
+        const int first = plan.first[y];
+        unsigned char * out_row = dst + (size_t) y * row_mid;
+        for (int x = 0; x < dw; ++x) {
+            double acc[3] = {0.0, 0.0, 0.0};
+            for (int k = 0; k < plan.count[y]; ++k) {
+                const unsigned char * p = mid + (size_t) (first + k) * row_mid + (size_t) x * 3;
+                acc[0] += w[k] * p[0];
+                acc[1] += w[k] * p[1];
+                acc[2] += w[k] * p[2];
+            }
+            out_row[(size_t) x * 3 + 0] = clip_u8(acc[0]);
+            out_row[(size_t) x * 3 + 1] = clip_u8(acc[1]);
+            out_row[(size_t) x * 3 + 2] = clip_u8(acc[2]);
+        }
+    }
+}
+
+// Deterministic teardown of the C handles a run owns. Guards are constructed in
+// acquisition order and released in reverse, so a failure unwinds the model and its Metal
+// residency sets before llama_backend_free() instead of leaving them to the static
+// destructors at exit() (which assert on a non-empty residency set).
+struct Unwind {
+    void (*release)(void *) = nullptr;
+    void * handle = nullptr;
+
+    Unwind() = default;
+    Unwind(void (*fn)(void *), void * h) : release(fn), handle(h) {}
+    Unwind(const Unwind &) = delete;
+    Unwind & operator=(const Unwind &) = delete;
+    Unwind(Unwind && other) noexcept : release(other.release), handle(other.handle) {
+        other.release = nullptr;
+        other.handle = nullptr;
+    }
+    Unwind & operator=(Unwind && other) noexcept {
+        if (this != &other) {
+            if (release) {
+                release(handle);
+            }
+            release = other.release;
+            handle = other.handle;
+            other.release = nullptr;
+            other.handle = nullptr;
+        }
+        return *this;
+    }
+    ~Unwind() {
+        if (release) {
+            release(handle);
+        }
+    }
+};
 
 // ---------------------------------------------------------------------------
 // runtime helpers
@@ -1408,7 +1688,8 @@ int main(int argc, char ** argv) {
                     "  --model-ref DIR         WeVis model reference (default $WEVISONE_VL_MODEL_REF or\n"
                     "                          ~/Models/wevisone-vl-2b-current)\n"
                     "  --task NAME             referring (default), detection, ocr_grounding, point, freeform\n"
-                    "  --max-new-tokens N      override the recorded decode budget\n"
+                    "  --max-new-tokens N      override the decode budget\n"
+                    "  --n-ctx N               context size (default: prompt tokens + decode budget)\n"
                     "  --threads N             CPU threads (default: all hardware threads)\n"
                     "  --gpu-layers N          layers offloaded to Metal (0 = CPU only)\n"
                     "  --cpu                   shorthand for --gpu-layers 0\n"
@@ -1417,13 +1698,14 @@ int main(int argc, char ** argv) {
                     "  --allow-runtime-mismatch  run even if llama.cpp version differs from the reference\n"
                     "  --verbose               full llama.cpp logs on stderr\n"
                     "\n"
-                    "stdout: one JSON object. stderr: logs. exit 0 only when a shape was decoded.\n"
+                    "stdout: one JSON object. stderr: logs.\n"
+                    "an absent target is exit 0 with result.found false and a null box.\n"
                     "\n"
                     "exit codes: 0 ok, 2 usage, 3 input/model reference, 4 runtime init,\n"
-                    "            5 tokenize/prefill/decode, 6 no parsable box\n");
+                    "            5 tokenize/prefill/decode\n");
                 return 0;
             } else if (arg == "--version") {
-                std::printf("wevisone-ground 1.1.0\n");
+                std::printf("wevisone-ground 1.2.0\n");
                 return 0;
             } else {
                 fail(2, "usage", "unknown argument: " + arg);
@@ -1478,8 +1760,9 @@ int main(int argc, char ** argv) {
                    ", \"temperature\": " + jnum(ref.temperature) +
                    ", \"repetition_penalty\": " + jnum(ref.repetition_penalty) +
                    ", \"max_new_tokens\": " + std::to_string(max_new_tokens) +
+                   ", \"max_new_tokens_source\": " + jstr(ref.max_new_tokens_source) +
                    ", \"stop_token_ids\": " + jint_arr(ref.stop_token_ids) + "},\n";
-            out += "  \"vision\": {\"source\": \"generation.json\", \"min_pixels\": " +
+            out += "  \"vision\": {\"source\": " + jstr(ref.pixel_budget_source) + ", \"min_pixels\": " +
                    std::to_string(ref.min_pixels) +
                    ", \"max_pixels\": " + std::to_string(ref.max_pixels) +
                    ", \"image_min_tokens\": " + std::to_string(min_tokens) +
@@ -1540,6 +1823,7 @@ int main(int argc, char ** argv) {
         std::fflush(stdout);
         llama_log_set(log_callback, nullptr);
         llama_backend_init();
+        Unwind backend_unwind([](void *) { llama_backend_free(); }, nullptr);
 
         const std::string runtime_version = llama_version() ? llama_version() : "";
         const bool runtime_ok = ref.runtime_version.empty() || runtime_version == ref.runtime_version;
@@ -1561,6 +1845,7 @@ int main(int argc, char ** argv) {
         if (!model) {
             fail(4, "model_load", "llama_model_load_from_file failed for " + ref.text_gguf);
         }
+        Unwind model_unwind([](void * p) { llama_model_free((llama_model *) p); }, model);
 
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = (uint32_t) opt.n_ctx;
@@ -1574,6 +1859,7 @@ int main(int argc, char ** argv) {
         if (!ctx) {
             fail(4, "context_init", "llama_init_from_model failed");
         }
+        Unwind context_unwind([](void * p) { llama_free((llama_context *) p); }, ctx);
         const llama_vocab * vocab = llama_model_get_vocab(model);
         const int n_vocab = llama_vocab_n_tokens(vocab);
         verify_loaded_backends(ref, gpu_layers);
@@ -1620,6 +1906,7 @@ int main(int argc, char ** argv) {
         if (!mctx) {
             fail(4, "mmproj_load", "mtmd_init_from_file failed for " + ref.mmproj_gguf);
         }
+        Unwind mtmd_unwind([](void * p) { mtmd_free((mtmd_context *) p); }, mctx);
         model_load_ms = ms_since(t_load);
 
         const std::string marker = mtmd_get_marker(mctx) ? std::string(mtmd_get_marker(mctx)) : default_marker;
@@ -1633,15 +1920,42 @@ int main(int argc, char ** argv) {
         if (!bitmap_wrap.bitmap) {
             fail(3, "image_decode", "could not decode image: " + opt.image);
         }
+        Unwind source_bitmap_unwind([](void * p) { mtmd_bitmap_free((mtmd_bitmap *) p); }, bitmap_wrap.bitmap);
         const int src_w = (int) mtmd_bitmap_get_nx(bitmap_wrap.bitmap);
         const int src_h = (int) mtmd_bitmap_get_ny(bitmap_wrap.bitmap);
         const char * image_id = mtmd_bitmap_get_id(bitmap_wrap.bitmap);
         const std::string image_sha = image_id ? std::string(image_id) : std::string();
 
+        // Released preprocessing: patch-aligned resize to the pixel budget, no padding.
+        const int align_px = ref.patch_size * ref.spatial_merge_size;
+        const TargetSize target =
+            smart_resize(src_w, src_h, align_px, ref.min_pixels, ref.max_pixels);
+        if (target.width <= 0 || target.height <= 0) {
+            fail(3, "preprocess", "could not derive a preprocessing target for " + opt.image);
+        }
+        const bool rescaled = target.width != src_w || target.height != src_h;
+        mtmd_bitmap * model_bitmap = bitmap_wrap.bitmap;
+        std::vector<unsigned char> resized;
+        Unwind scaled_bitmap_unwind;
+        if (rescaled) {
+            resized.assign((size_t) target.width * (size_t) target.height * 3, 0);
+            resize_bicubic_rgb(mtmd_bitmap_get_data(bitmap_wrap.bitmap), src_w, src_h,
+                               resized.data(), target.width, target.height);
+            model_bitmap = mtmd_bitmap_init((uint32_t) target.width, (uint32_t) target.height,
+                                            resized.data());
+            if (!model_bitmap) {
+                fail(5, "preprocess", "could not allocate the resized bitmap");
+            }
+            // Keep the image identity of the decoded source, not of the derived buffer.
+            mtmd_bitmap_set_id(model_bitmap, image_sha.c_str());
+            scaled_bitmap_unwind =
+                Unwind([](void * p) { mtmd_bitmap_free((mtmd_bitmap *) p); }, model_bitmap);
+        }
+
         // ---- tokenize ----------------------------------------------------
         mtmd_input_text input_text{final_prompt.c_str(), final_prompt.size(), false, true};
         mtmd::input_chunks_ptr chunks(mtmd_input_chunks_init());
-        const mtmd_bitmap * bitmaps[1] = {bitmap_wrap.bitmap};
+        const mtmd_bitmap * bitmaps[1] = {model_bitmap};
         const int32_t tok_rc = mtmd_tokenize(mctx, chunks.get(), &input_text, bitmaps, 1);
         if (tok_rc != 0) {
             fail(5, "tokenize", "mtmd_tokenize failed (code " + std::to_string(tok_rc) + ")");
@@ -1684,6 +1998,20 @@ int main(int argc, char ** argv) {
                     fail(5, "tokenize", "unexpected non-text/non-image chunk in the prompt");
             }
         }
+        // The geometry the model saw must be exactly the resized source: no padding, no
+        // second resample. Anything else means the bins cannot be read back onto the source.
+        if (mtmd_decode_use_mrope(mctx) && image_tokens > 0) {
+            const int expect_x = target.width / align_px;
+            const int expect_y = target.height / align_px;
+            if (image_tokens_x != expect_x || image_tokens_y != expect_y) {
+                fail(5, "preprocess",
+                     "runtime saw a " + std::to_string(image_tokens_x) + "x" +
+                         std::to_string(image_tokens_y) + " image-token grid for a " +
+                         std::to_string(target.width) + "x" + std::to_string(target.height) +
+                         " px input (expected " + std::to_string(expect_x) + "x" +
+                         std::to_string(expect_y) + ")");
+            }
+        }
         const size_t n_prompt_tokens = mtmd_helper_get_n_tokens(chunks.get());
         const llama_pos n_prompt_pos = mtmd_helper_get_n_pos(chunks.get());
         if ((int) n_prompt_pos + max_new_tokens + 8 > opt.n_ctx) {
@@ -1717,10 +2045,10 @@ int main(int argc, char ** argv) {
 
         const float penalty = (float) ref.repetition_penalty;
         llama_batch batch = llama_batch_init(1, 0, 1);
+        Unwind batch_unwind([](void * p) { llama_batch_free(*(llama_batch *) p); }, &batch);
         for (int step = 0; step < max_new_tokens; ++step) {
             const float * logits = llama_get_logits_ith(ctx, -1);
             if (!logits) {
-                llama_batch_free(batch);
                 fail(5, "decode", "no logits available after prefill");
             }
             std::memcpy(scores.data(), logits, sizeof(float) * (size_t) n_vocab);
@@ -1768,18 +2096,26 @@ int main(int argc, char ** argv) {
             batch.logits[0] = 1;
             const int dec_rc = llama_decode(ctx, batch);
             if (dec_rc != 0) {
-                llama_batch_free(batch);
                 fail(5, "decode", "llama_decode failed (code " + std::to_string(dec_rc) + ")");
             }
             n_past += 1;
         }
-        llama_batch_free(batch);
         decode_ms = ms_since(t_decode);
 
         // ---- parse -------------------------------------------------------
+        // A cut answer is neither a box nor an absence: report it as its own failure so a
+        // counting or OCR caller never receives a partial list as if it were complete.
+        if (budget_exhausted) {
+            std::fprintf(stderr, "[wevisone-ground] truncated: %s\n", response.c_str());
+            fail(7, "truncated",
+                 "generation reached max_new_tokens " + std::to_string(max_new_tokens) +
+                     " without a stop token; the answer is incomplete");
+        }
+
         std::vector<ParsedShape> shapes;
         std::string method;
-        parse_shapes(response, src_w, src_h, shapes, method);
+        Absence absence;
+        parse_shapes(response, src_w, src_h, shapes, method, absence);
 
         std::vector<const ParsedShape *> boxes;
         std::vector<const ParsedShape *> points;
@@ -1790,9 +2126,23 @@ int main(int argc, char ** argv) {
                 points.push_back(&s);
             }
         }
-        if (boxes.empty() && points.empty()) {
+        // An explicit absence is a normal answer of the released model, not a producer
+        // failure: report it as found=false with no box so a caller does not have to turn
+        // a clean negative into an error. The freeform route answers in prose, which is its
+        // result. Output with no coordinates, no absence statement and no prose answer is
+        // still malformed and stays an error.
+        const bool freeform = task == "freeform";
+        const std::string answer = strip_copy(response);
+        bool found = !(boxes.empty() && points.empty());
+        if (freeform && !found && !answer.empty()) {
+            found = true;
+        }
+        if (!found && absence.form.empty()) {
             std::fprintf(stderr, "[wevisone-ground] response: %s\n", response.c_str());
             fail(6, "no_shape", "model answer contains no parsable box or point");
+        }
+        if (!found) {
+            std::fprintf(stderr, "[wevisone-ground] absent: %s\n", response.c_str());
         }
 
         const double total_ms = ms_since(t_start);
@@ -1802,7 +2152,7 @@ int main(int argc, char ** argv) {
         out += "{\n";
         out += "  \"schema\": \"wevisone-ground/v1\",\n";
         out += "  \"ok\": true,\n";
-        out += "  \"tool\": {\"name\": \"wevisone-ground\", \"version\": \"1.1.0\", \"producer\": \"wevisone-vl/native\"},\n";
+        out += "  \"tool\": {\"name\": \"wevisone-ground\", \"version\": \"1.2.0\", \"producer\": \"wevisone-vl/native\"},\n";
         out += "  \"request\": {\n";
         out += "    \"task\": " + jstr(task) + ",\n";
         out += "    \"select\": " + jstr(opt.select) + ",\n";
@@ -1812,6 +2162,14 @@ int main(int argc, char ** argv) {
         out += "  },\n";
 
         out += "  \"result\": {\n";
+        out += "    \"found\": " + std::string(found ? "true" : "false") + ",\n";
+        if (!found) {
+            out += "    \"absent\": {\"explicit\": true, \"form\": " + jstr(absence.form) +
+                   ", \"ref\": " + jstr(absence.ref) + "},\n";
+        }
+        if (freeform) {
+            out += "    \"text\": " + jstr(answer) + ",\n";
+        }
         if (!boxes.empty()) {
             const ParsedShape & b = *boxes.front();
             std::vector<double> px_int = {
@@ -1912,7 +2270,7 @@ int main(int argc, char ** argv) {
                    jstr(g_loaded_backends[k].path) + "}";
         }
         out += "]},\n";
-        out += "    \"vision\": {\"source\": \"generation.json\", \"min_pixels\": " +
+        out += "    \"vision\": {\"source\": " + jstr(ref.pixel_budget_source) + ", \"min_pixels\": " +
                std::to_string(ref.min_pixels) +
                ", \"max_pixels\": " + std::to_string(ref.max_pixels) +
                ", \"image_min_tokens\": " + std::to_string(min_tokens) +
@@ -1921,7 +2279,12 @@ int main(int argc, char ** argv) {
                ", \"token_grid\": [" + std::to_string(image_tokens_x) + ", " + std::to_string(image_tokens_y) + "]" +
                ", \"processed_px\": [" +
                std::to_string(image_tokens_x * ref.patch_size * ref.spatial_merge_size) + ", " +
-               std::to_string(image_tokens_y * ref.patch_size * ref.spatial_merge_size) + "]}\n";
+               std::to_string(image_tokens_y * ref.patch_size * ref.spatial_merge_size) + "]" +
+               ", \"preprocess\": {\"source_px\": [" + std::to_string(src_w) + ", " +
+               std::to_string(src_h) + "], \"target_px\": [" + std::to_string(target.width) + ", " +
+               std::to_string(target.height) + "], \"align_px\": " + std::to_string(align_px) +
+               ", \"resized\": " + std::string(rescaled ? "true" : "false") +
+               ", \"resize\": \"bicubic\", \"padding\": \"none\"}}\n";
         out += "  },\n";
 
         out += "  \"sampling\": {\"greedy\": " + std::string(ref.temperature <= 0.0 ? "true" : "false") +
@@ -1930,6 +2293,7 @@ int main(int argc, char ** argv) {
                ", \"temperature\": " + jnum(ref.temperature) +
                ", \"repetition_penalty\": " + jnum(ref.repetition_penalty) +
                ", \"max_new_tokens\": " + std::to_string(max_new_tokens) +
+               ", \"max_new_tokens_source\": " + jstr(ref.max_new_tokens_source) +
                ", \"stop_token_ids\": " + jint_arr(ref.stop_token_ids) + "},\n";
         out += "  \"tokens\": {\"prompt\": " + std::to_string(n_prompt_tokens) +
                ", \"prompt_positions\": " + std::to_string((long long) n_prompt_pos) +
@@ -1943,12 +2307,6 @@ int main(int argc, char ** argv) {
 
         std::fputs(out.c_str(), stdout);
         std::fflush(stdout);
-
-        mtmd_bitmap_free(bitmap_wrap.bitmap);
-        mtmd_free(mctx);
-        llama_free(ctx);
-        llama_model_free(model);
-        llama_backend_free();
         return 0;
     } catch (const Failure & f) {
         error_kind = f.kind;
