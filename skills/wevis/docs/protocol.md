@@ -30,7 +30,9 @@ Each box carries `xyxy_px` (source pixels, top-left origin), `xyxy_px_int`, `xyx
 `bins_1000`. `request`, `model`, `sampling`, `tokens`
 and `timing` are echoed alongside. Timing fields: `request_wall_ms`, `runtime_ms`,
 `loaded_session_ms` (the load this process paid once), `vision_encode_ms`,
-`prefix_prefill_ms`, `suffix_prefill_ms`, `decode_wall_ms`, `decode_passes`, `decoder_ms`.
+`prefix_prefill_ms`, `suffix_prefill_ms`, `decode_wall_ms`, `decode_passes`, `decoder_ms`, and
+`gpu_lease` (`held`, `lent`, `shared` or `external`; only `held`, `lent` and `external` are timed
+under the GPU lock).
 
 ## Primitives (`primitive`, with `select`)
 
@@ -44,7 +46,7 @@ All boxes in requests are source pixels `[x1, y1, x2, y2]`.
 | `matte` | `box` | `alpha_base64` (grayscale PNG), `alpha_width`, `alpha_height`, `decoder_ms` |
 
 Primitive replies have schema `wevisone-primitive/v1` with `image {bytes, width, height}`,
-`model`, `vision` and `timing {forward_ms, request_wall_ms}`.
+`model`, `vision` and `timing {forward_ms, request_wall_ms, gpu_lease}`.
 
 ## Identity
 

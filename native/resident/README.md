@@ -91,7 +91,7 @@ records its pid there. A second producer for the same socket exits 0 with
 `WEVIS_ALREADY_SERVING`, and only the lock holder replaces a stale socket file. The first client
 that finds no listener starts the producer detached (new session, stdio to `/dev/null`, log
 `resident.log` beside the socket) and retries `connect` for up to 30 s. Same-UID clients are
-served one request at a time. The producer exits after `--idle-seconds` without a request
+read and admitted concurrently, and their requests execute one at a time. The producer exits after `--idle-seconds` without a request
 (default 900) and unloads on memory pressure. Clients never signal the producer; the mac-models
 installer stops a producer of the previous release after linking a new one.
 
@@ -126,13 +126,17 @@ normalize only across the supplied candidate set. Attempt 06 measured this tree 
 own presence forward on one real image, not against an independent model oracle. Whole generation
 and zero-generation masks never substitute SAM2/Mask2Alpha for the WeVis decoder.
 
-Each request holds the shared `/tmp/fornace-gpu.lock` flock while it executes and can be
-cancelled while it waits. When the lock is already held and the first line of the lock file is
-the pid or process group of the connected client (`LOCAL_PEERPID`) or of one of its ancestors,
-the request runs under that holder's lock, so a client that took the lock for a bounded run
-does not deadlock against the producer it started. The load at process start runs only while the
-lock is free (`WEVIS_PRELOAD_DEFERRED` otherwise), and a deferred load happens in the first
-request. `--external-gpu-lock` is for a complete bounded run started under `lockf`: the lock file's
+GPU admission reads the shared `/tmp/fornace-gpu.lock` as it is at that moment, for each
+request, on that request's own thread, so a waiting request never holds up another. A free lock
+is taken for the request (`timing.gpu_lease: held`). A held lock whose file's first line is the
+pid or process group of the connected client (`LOCAL_PEERPID`) or of one of its ancestors lends
+that holder's lock (`lent`): whichever session holds the lock now, not the session that started
+the producer. A lock held by anyone else means an untimed run, which goes without the lock while
+`kern.memorystatus_level` (the free percentage `memory_pressure` prints) is at least 40
+(`shared`); below that the request logs `WEVIS_GPU_WAIT`, re-reads all three every 20 ms and can
+be cancelled. Another request of this producer holding the lock is waited for, one execution at
+most. The load at process start runs only while the lock is free (`WEVIS_PRELOAD_DEFERRED`
+otherwise), and a deferred load happens in the first request. `--external-gpu-lock` is for a complete bounded run started under `lockf`: the lock file's
 recorded pid or process group must then belong to the service's process group.
 
 ## Current state, 8 November 2026

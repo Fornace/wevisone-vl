@@ -15,9 +15,10 @@ final class WevisOperation: @unchecked Sendable {
 
 // One shared service per user. Imagineer and Eugeny both connect to the same socket; the first
 // client that finds no live socket starts this process detached, and a second instance that
-// loses the singleton lock exits at once. Work serialization includes loading, GPU dispatch,
-// decoder and joined cancellation, not merely accepting the socket. After idleSeconds without a
-// request the process unloads, removes its socket and exits; the next client starts it again.
+// loses the singleton lock exits at once. Each connection is read and admitted to the GPU on its
+// own thread, so a request waiting for admission never holds up another; loading, GPU dispatch,
+// decoder and joined cancellation stay serial on `work`. After idleSeconds without a request
+// the process unloads, removes its socket and exits; the next client starts it again.
 final class WevisService: @unchecked Sendable {
     static var defaultSocket: String {
         NSHomeDirectory() + "/Library/Application Support/WeVis/resident.sock"
@@ -32,7 +33,8 @@ final class WevisService: @unchecked Sendable {
     private var stopped = false
     private var operations: [UUID: WevisOperation] = [:]
     private let accepting = DispatchGroup()
-    private var activeClient: Int32?
+    private let handlers = DispatchGroup()
+    private var clients = Set<Int32>()
     private var listener: Int32 = -1
     private var inode: UInt64 = 0
     private var lastUse = ContinuousClock.now
@@ -134,7 +136,7 @@ final class WevisService: @unchecked Sendable {
         idle.schedule(deadline: .now() + tick, repeating: tick)
         idle.setEventHandler { [weak self] in
             guard let self else { return }
-            state.lock(); let busy = activeClient != nil || stopped; state.unlock()
+            state.lock(); let busy = !clients.isEmpty || stopped; state.unlock()
             guard !busy, lastUse.duration(to: .now) >= .seconds(idleSeconds) else { return }
             fputs("WEVIS_IDLE_EXIT after \(Int(idleSeconds)) s\n", stderr)
             // shutdown() joins the work queue, so it runs off it.
@@ -149,10 +151,10 @@ final class WevisService: @unchecked Sendable {
             state.lock(); let key = UUID(); operations[key] = op; state.unlock()
             defer { state.lock(); operations.removeValue(forKey: key); state.unlock() }
             do {
-                guard let lockFD = try gpuLease(op, peer: nil, wait: false) else {
+                guard let lease = try gpuLease(op, peer: nil) else {
                     fputs("WEVIS_PRELOAD_DEFERRED GPU lock is busy\n", stderr); return
                 }
-                defer { if lockFD >= 0 { ftruncate(lockFD, 0); flock(lockFD, LOCK_UN); close(lockFD) } }
+                defer { Self.release(lease) }
                 try model.load(cancellation: op.cancellation)
             } catch { fputs("WeVis preload failed: \(error)\n", stderr) }
             lastUse = .now
@@ -194,12 +196,11 @@ final class WevisService: @unchecked Sendable {
                 }
                 state.lock()
                 if stopped { close(client); state.unlock(); break }
-                activeClient = client
+                clients.insert(client); handlers.enter()
                 state.unlock()
                 work.async { [self] in lastUse = .now }
-                // Serial transport admission keeps subsequent image-sized requests in the
-                // listen backlog. Shutdown wakes and joins even a partially read request.
-                handle(client)
+                // Shutdown wakes every client, including a partially read request, and joins it.
+                DispatchQueue.global(qos: .utility).async { [self] in handle(client); handlers.leave() }
             }
         }
         return true
@@ -213,11 +214,11 @@ final class WevisService: @unchecked Sendable {
         // The accept loop and handle() own close. Wake their blocking I/O under the
         // same state lock that protects descriptor retirement, without an fd reuse race.
         if listener >= 0 { Darwin.shutdown(listener, SHUT_RDWR) }
-        if let activeClient { Darwin.shutdown(activeClient, SHUT_RDWR) }
+        clients.forEach { Darwin.shutdown($0, SHUT_RDWR) }
         state.unlock()
         current.forEach { $0.cancel() }
         idle?.cancel(); pressure?.cancel()
-        accepting.wait()
+        accepting.wait(); handlers.wait()
         work.sync { model.unload() }
         var s = stat()
         if lstat(socketPath, &s) == 0, UInt64(s.st_ino) == inode, s.st_uid == getuid(), (s.st_mode & S_IFMT) == S_IFSOCK {
@@ -225,14 +226,22 @@ final class WevisService: @unchecked Sendable {
         }
     }
 
-    // Existing native helper's flock is also used by direct service jobs. In externally
-    // locked verification, require the actual lock holder's recorded child PID to be our
-    // process group, plus a held flock. A request cannot grant itself GPU ownership.
-    // Returns the held lock descriptor, -1 when the work runs under a lock someone else holds
-    // for it, or nil when wait is false and the lock is busy.
-    private func gpuLease(_ op: WevisOperation, peer: Int32?, wait: Bool = true) throws -> Int32? {
+    struct GPULease { let fd: Int32; let mode: String }
+
+    // GPU admission, outside the serial queue. In externally locked verification the lock
+    // holder's recorded pid must be this process group, plus a held flock; a request cannot
+    // grant itself GPU ownership. Otherwise every pass re-reads the lock as it is now:
+    //   free: the request takes it ("held");
+    //   held, and the first line of the lock file is the pid or process group of the client or
+    //   one of its ancestors: the request runs under that holder's lock ("lent");
+    //   held by another request of this process: wait for it, one execution at most;
+    //   held by anyone else: an untimed run, which goes without the lock while at least 40
+    //   percent of memory is free ("shared"), and otherwise waits for one of these to change.
+    // A request never waits on a session that has ended or on the client that started this
+    // process. The load at start (peer nil) only ever takes a free lock; nil means busy.
+    private func gpuLease(_ op: WevisOperation, peer: Int32?, id: String = "") throws -> GPULease? {
         let path = "/tmp/fornace-gpu.lock"
-        let fd = open(path, O_RDWR | O_CREAT, 0o666)
+        let fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o666)
         guard fd >= 0 else { throw WevisError("gpu_lock", String(cString: strerror(errno))) }
         if externalGPULock {
             if flock(fd, LOCK_EX | LOCK_NB) == 0 {
@@ -240,42 +249,58 @@ final class WevisService: @unchecked Sendable {
                 throw WevisError("gpu_lock", "External GPU lock was not held")
             }
             guard errno == EWOULDBLOCK else { close(fd); throw WevisError("gpu_lock", "Cannot verify external flock") }
-            var bytes = [UInt8](repeating: 0, count: 128)
-            let n = pread(fd, &bytes, bytes.count, 0)
+            let holder = Self.recordedHolder(fd)
             close(fd)
             // The recorded holder is this process group, or a process in it (a harness that
             // records the app it launched beside this service).
-            guard n > 0, let first = String(decoding: bytes.prefix(n), as: UTF8.self).split(separator: "\n").first,
-                  let holder = Int32(first), holder == getpgrp() || getpgid(holder) == getpgrp() else {
+            guard let holder, holder == getpgrp() || getpgid(holder) == getpgrp() else {
                 throw WevisError("gpu_lock", "External GPU lock does not belong to this process group")
             }
-            return -1
+            return GPULease(fd: -1, mode: "external")
         }
-        // A client whose own process, or an ancestor of it, holds the lock lends it to its
-        // request (a GPU-locked harness driving Imagineer or Eugeny). The holder is the lock
-        // file's first line: a pid or a process group.
-        if let peer, Self.lockHeldByAncestor(fd, peer: peer) { close(fd); return -1 }
-        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            if !wait, errno == EWOULDBLOCK { close(fd); return nil }
-            guard errno == EWOULDBLOCK || errno == EINTR else { close(fd); throw WevisError("gpu_lock", String(cString: strerror(errno))) }
+        var waiting = false
+        while true {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                let recorded = Data("\(getpid())\n\(ISO8601DateFormatter().string(from: Date()))\n".utf8)
+                guard ftruncate(fd, 0) == 0,
+                      recorded.withUnsafeBytes({ pwrite(fd, $0.baseAddress, $0.count, 0) }) == recorded.count else {
+                    flock(fd, LOCK_UN); close(fd); throw WevisError("gpu_lock", "Cannot record GPU ownership")
+                }
+                return GPULease(fd: fd, mode: "held")
+            }
+            let failure = errno
+            guard failure == EWOULDBLOCK || failure == EINTR else { close(fd); throw WevisError("gpu_lock", String(cString: strerror(failure))) }
+            guard let peer else { close(fd); return nil }
+            if failure == EWOULDBLOCK {
+                let holder = Self.recordedHolder(fd)
+                if let holder, Self.peer(peer, descendsFrom: holder) { close(fd); return GPULease(fd: -1, mode: "lent") }
+                // This process as holder is another request here, which ends after one execution.
+                if holder != getpid() {
+                    let free = Self.memoryFreePercent()
+                    if free >= 40 { close(fd); return GPULease(fd: -1, mode: "shared") }
+                    if !waiting { waiting = true; fputs("WEVIS_GPU_WAIT \(id) memory_free=\(free)%\n", stderr) }
+                }
+            }
             if op.cancelled { close(fd); throw WevisError("cancelled", "Cancelled while waiting for GPU") }
             usleep(20_000)
         }
-        let recorded = Data("\(getpid())\n\(ISO8601DateFormatter().string(from: Date()))\n".utf8)
-        guard ftruncate(fd, 0) == 0,
-              recorded.withUnsafeBytes({ pwrite(fd, $0.baseAddress, $0.count, 0) }) == recorded.count else {
-            flock(fd, LOCK_UN); close(fd); throw WevisError("gpu_lock", "Cannot record GPU ownership")
-        }
-        return fd
     }
 
-    private static func lockHeldByAncestor(_ fd: Int32, peer: Int32) -> Bool {
-        if flock(fd, LOCK_EX | LOCK_NB) == 0 { flock(fd, LOCK_UN); return false }
-        guard errno == EWOULDBLOCK else { return false }
+    private static func release(_ lease: GPULease) {
+        guard lease.fd >= 0 else { return }
+        ftruncate(lease.fd, 0); flock(lease.fd, LOCK_UN); close(lease.fd)
+    }
+
+    // The lock file's first line as written by whoever holds the lock now: a pid or a process group.
+    private static func recordedHolder(_ fd: Int32) -> Int32? {
         var bytes = [UInt8](repeating: 0, count: 128)
         let n = pread(fd, &bytes, bytes.count, 0)
         guard n > 0, let first = String(decoding: bytes.prefix(n), as: UTF8.self).split(separator: "\n").first,
-              let holder = Int32(first), holder > 1 else { return false }
+              let holder = Int32(first), holder > 1 else { return nil }
+        return holder
+    }
+
+    private static func peer(_ peer: Int32, descendsFrom holder: Int32) -> Bool {
         var pid: pid_t = 0
         var length = socklen_t(MemoryLayout<pid_t>.size)
         guard getsockopt(peer, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 else { return false }
@@ -290,13 +315,20 @@ final class WevisService: @unchecked Sendable {
         return false
     }
 
+    // The figure `memory_pressure` prints as "System-wide memory free percentage".
+    private static func memoryFreePercent() -> Int32 {
+        var level: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        return sysctlbyname("kern.memorystatus_level", &level, &size, nil, 0) == 0 ? level : 0
+    }
+
     private func handle(_ fd: Int32) {
         var id = "", monitor: DispatchSourceRead?
         let monitorStopped = DispatchSemaphore(value: 0)
         defer {
             if let monitor { monitor.cancel(); monitorStopped.wait() }
             state.lock()
-            if activeClient == fd { activeClient = nil }
+            clients.remove(fd)
             close(fd)
             state.unlock()
         }
@@ -354,16 +386,18 @@ final class WevisService: @unchecked Sendable {
             }
             readSource.setCancelHandler { monitorStopped.signal() }
             monitor = readSource; readSource.resume()
+            if op.cancelled { throw WevisError("cancelled", "Client disconnected") }
+            guard let lease = try gpuLease(op, peer: fd, id: id) else { throw WevisError("gpu_lock", "No GPU admission") }
+            defer { Self.release(lease) }
             let response = try work.sync { () throws -> [String: Any] in
                 if op.cancelled { throw WevisError("cancelled", "Client disconnected") }
                 let prepared = try model.prepare(request, cancellation: op.cancellation)
                 if op.cancelled { throw WevisError("cancelled", "Client disconnected during request preparation") }
-                let lockFD = try gpuLease(op, peer: fd) ?? -1
-                defer { if lockFD >= 0 { ftruncate(lockFD, 0); flock(lockFD, LOCK_UN); close(lockFD) } }
                 defer { lastUse = .now }
-                fputs("WEVIS_OPERATION_BEGIN \(id)\n", stderr)
-                let result = try model.execute(request, prepared: prepared, cancellation: op.cancellation)
+                fputs("WEVIS_OPERATION_BEGIN \(id) gpu=\(lease.mode)\n", stderr)
+                var result = try model.execute(request, prepared: prepared, cancellation: op.cancellation)
                 guard !op.cancelled else { throw WevisError("cancelled", "Operation joined after cancellation") }
+                if var timing = result["timing"] as? [String: Any] { timing["gpu_lease"] = lease.mode; result["timing"] = timing }
                 return result
             }
             try send(fd, ["schema": "wevisone-resident/v1", "id": id, "ok": true, "result": response])
