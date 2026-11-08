@@ -417,7 +417,7 @@ struct Options {
     std::string task;
     int max_new_tokens = -1;
     int threads = 0;
-    int n_ctx = 4096;
+    int n_ctx = 0;            // 0 = prompt tokens + decode budget, sized after tokenization
     int n_batch = 2048;
     int n_ubatch = 1024;
     int gpu_layers = -1;      // -1 = backend default from metadata, 0 = CPU only
@@ -1847,19 +1847,6 @@ int main(int argc, char ** argv) {
         }
         Unwind model_unwind([](void * p) { llama_model_free((llama_model *) p); }, model);
 
-        llama_context_params cparams = llama_context_default_params();
-        cparams.n_ctx = (uint32_t) opt.n_ctx;
-        cparams.n_batch = (uint32_t) opt.n_batch;
-        cparams.n_ubatch = (uint32_t) opt.n_ubatch;
-        cparams.n_seq_max = 1;
-        cparams.n_threads = threads;
-        cparams.n_threads_batch = threads;
-        cparams.no_perf = true;
-        llama_context * ctx = llama_init_from_model(model, cparams);
-        if (!ctx) {
-            fail(4, "context_init", "llama_init_from_model failed");
-        }
-        Unwind context_unwind([](void * p) { llama_free((llama_context *) p); }, ctx);
         const llama_vocab * vocab = llama_model_get_vocab(model);
         const int n_vocab = llama_vocab_n_tokens(vocab);
         verify_loaded_backends(ref, gpu_layers);
@@ -2014,10 +2001,28 @@ int main(int argc, char ** argv) {
         }
         const size_t n_prompt_tokens = mtmd_helper_get_n_tokens(chunks.get());
         const llama_pos n_prompt_pos = mtmd_helper_get_n_pos(chunks.get());
-        if ((int) n_prompt_pos + max_new_tokens + 8 > opt.n_ctx) {
-            fail(5, "context", "prompt positions " + std::to_string((int) n_prompt_pos) +
-                                   " plus the decode budget exceed n_ctx " + std::to_string(opt.n_ctx));
+        // Every prompt token, image tokens included, occupies a KV cell even though M-RoPE
+        // gives the image fewer positions, so the context is sized on tokens.
+        const int n_ctx_needed = (int) std::max<size_t>(n_prompt_tokens, (size_t) n_prompt_pos) + max_new_tokens + 8;
+        const int n_ctx = opt.n_ctx > 0 ? opt.n_ctx : n_ctx_needed;
+        if (n_ctx_needed > n_ctx) {
+            fail(5, "context", "prompt tokens " + std::to_string((int) n_prompt_tokens) +
+                                   " plus the decode budget exceed n_ctx " + std::to_string(n_ctx));
         }
+        opt.n_ctx = n_ctx;
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = (uint32_t) opt.n_ctx;
+        cparams.n_batch = (uint32_t) opt.n_batch;
+        cparams.n_ubatch = (uint32_t) opt.n_ubatch;
+        cparams.n_seq_max = 1;
+        cparams.n_threads = threads;
+        cparams.n_threads_batch = threads;
+        cparams.no_perf = true;
+        llama_context * ctx = llama_init_from_model(model, cparams);
+        if (!ctx) {
+            fail(4, "context_init", "llama_init_from_model failed");
+        }
+        Unwind context_unwind([](void * p) { llama_free((llama_context *) p); }, ctx);
 
         // ---- prefill (vision tower + prompt) -----------------------------
         auto t_prefill = std::chrono::steady_clock::now();
