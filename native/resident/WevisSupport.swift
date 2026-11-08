@@ -1,6 +1,5 @@
 import Foundation
 import CoreGraphics
-import CryptoKit
 import ImageIO
 import Darwin
 
@@ -13,33 +12,6 @@ struct WevisError: Error, CustomStringConvertible {
 
 func wevisErrorText(_ bytes: [CChar]) -> String {
     String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-}
-
-func wevisSHA256(_ bytes: Data) -> String {
-    SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-}
-
-struct WevisFile: Decodable {
-    let path: String
-    let sha256: String
-
-    func resolve(against root: URL) throws -> URL {
-        guard !path.isEmpty, !path.contains("\0"), sha256.count == 64,
-              sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
-            throw WevisError("reference", "Invalid path or SHA-256 in producer reference")
-        }
-        let url = path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appendingPathComponent(path)
-        return url.resolvingSymlinksInPath().standardizedFileURL
-    }
-
-    func verifiedBytes(against root: URL) throws -> (URL, Data) {
-        let url = try resolve(against: root)
-        let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard wevisSHA256(bytes) == sha256 else {
-            throw WevisError("identity", "SHA-256 mismatch: \(url.path)")
-        }
-        return (url, bytes)
-    }
 }
 
 struct WevisGeneration: Decodable {
@@ -64,47 +36,89 @@ struct WevisGeneration: Decodable {
     }
 }
 
-struct WevisReference: Decodable {
-    let schema: String
-    let model_id: String
-    let weights: WevisFile
-    let tokenizer: WevisFile
-    let generation: WevisFile
-    let metallib: WevisFile
-    let decoder: WevisFile?
-    let preprocessing_id: String
-    let upstream: String
-
-    struct Loaded {
-        let reference: WevisReference
-        let url: URL
-        let sha256: String
-        let weightsURL: URL
-        let decoderURL: URL?
-        let metallibURL: URL
-        let tokenizerData: Data
-        let generation: WevisGeneration
+// Release identity is the MANIFEST.json written once at publish (BLAKE3 per file, recorded by
+// the publisher; mac-models and Settings verify it once after a download). At runtime nothing is
+// hashed: every listed file must exist as a regular file at its recorded byte size, executables
+// must be executable, and the roles below must name listed files.
+struct WevisRelease {
+    struct File: Decodable {
+        let path: String
+        let bytes: UInt64
+        let blake3: String
+        let executable: Bool?
+    }
+    struct Roles: Decodable {
+        let executable: String
+        let weights: String
+        let tokenizer: String
+        let generation: String
+        let metallib: String
+        let decoder: String
+    }
+    struct Manifest: Decodable {
+        let schema: String
+        let model: String
+        let store: String
+        let model_id: String
+        let preprocessing_id: String
+        let roles: Roles
+        let upstream: String
+        let files: [File]
     }
 
-    static func load(_ url: URL) throws -> Loaded {
-        let bytes = try Data(contentsOf: url)
-        let spec = try JSONDecoder().decode(Self.self, from: bytes)
-        guard spec.schema == "wevisone-resident-reference/v1", spec.model_id == "tencent/WeVisOne-VL-2B",
-              spec.preprocessing_id == "wevis-rgb8-bicubic-blockmajor-v1", !spec.upstream.isEmpty else {
-            throw WevisError("reference", "Unsupported resident reference")
+    static let schema = "wevisone-resident-release/v2"
+    let root: URL
+    let manifestURL: URL
+    let manifest: Manifest
+    let weightsURL: URL
+    let decoderURL: URL
+    let metallibURL: URL
+    let tokenizerData: Data
+    let generation: WevisGeneration
+    private let byPath: [String: File]
+
+    func blake3(_ path: String) -> String { byPath[path]?.blake3 ?? "" }
+
+    static func load(_ requested: URL) throws -> WevisRelease {
+        let root = requested.resolvingSymlinksInPath().standardizedFileURL
+        let manifestURL = root.appendingPathComponent("MANIFEST.json")
+        let manifest: Manifest
+        do { manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL)) }
+        catch { throw WevisError("release", "Cannot read \(manifestURL.path): \(error)") }
+        guard manifest.schema == schema, manifest.model == "wevisone-vl-2b-resident",
+              manifest.model_id == "tencent/WeVisOne-VL-2B",
+              manifest.preprocessing_id == "wevis-rgb8-bicubic-blockmajor-v1",
+              manifest.store == root.lastPathComponent, !manifest.upstream.isEmpty else {
+            throw WevisError("release", "Unsupported release manifest \(manifestURL.path)")
         }
-        let root = url.deletingLastPathComponent()
-        let weightsURL = try spec.weights.resolve(against: root)
-        // The native runtime hashes the actual mapped model and decoder. Small inputs are
-        // verified here and frozen for this model's resident lifetime.
-        let decoderURL = try spec.decoder?.resolve(against: root)
-        let (metalURL, _) = try spec.metallib.verifiedBytes(against: root)
-        let (_, tok) = try spec.tokenizer.verifiedBytes(against: root)
-        let (_, genBytes) = try spec.generation.verifiedBytes(against: root)
-        let gen = try JSONDecoder().decode(WevisGeneration.self, from: genBytes)
-        try gen.validate()
-        return Loaded(reference: spec, url: url, sha256: wevisSHA256(bytes), weightsURL: weightsURL,
-                      decoderURL: decoderURL, metallibURL: metalURL, tokenizerData: tok, generation: gen)
+        var byPath: [String: File] = [:]
+        for file in manifest.files {
+            guard !file.path.isEmpty, !file.path.hasPrefix("/"), !file.path.contains("\0"),
+                  !file.path.split(separator: "/").contains(".."), file.blake3.hasPrefix("blake3:"),
+                  byPath.updateValue(file, forKey: file.path) == nil else {
+                throw WevisError("release", "Invalid manifest entry \(file.path)")
+            }
+            var s = stat()
+            let path = root.appendingPathComponent(file.path).path
+            guard stat(path, &s) == 0, (s.st_mode & S_IFMT) == S_IFREG, UInt64(s.st_size) == file.bytes else {
+                throw WevisError("release", "\(file.path) is missing or not \(file.bytes) bytes")
+            }
+            if file.executable == true, access(path, X_OK) != 0 {
+                throw WevisError("release", "\(file.path) is not executable")
+            }
+        }
+        let roles = manifest.roles
+        for role in [roles.executable, roles.weights, roles.tokenizer, roles.generation, roles.metallib, roles.decoder] {
+            guard byPath[role] != nil else { throw WevisError("release", "Role file \(role) is not listed") }
+        }
+        let url = { (path: String) in root.appendingPathComponent(path) }
+        let tokenizer = try Data(contentsOf: url(roles.tokenizer))
+        let generation = try JSONDecoder().decode(WevisGeneration.self, from: Data(contentsOf: url(roles.generation)))
+        try generation.validate()
+        return WevisRelease(root: root, manifestURL: manifestURL, manifest: manifest,
+                            weightsURL: url(roles.weights), decoderURL: url(roles.decoder),
+                            metallibURL: url(roles.metallib), tokenizerData: tokenizer,
+                            generation: generation, byPath: byPath)
     }
 }
 
@@ -163,6 +177,24 @@ func wevisImage(_ raw: Any?) throws -> (Data, Int, Int) {
         throw WevisError("invalid_request", "Image pixels must be upright; EXIF rotations are not applied")
     }
     return (data, w, h)
+}
+
+func wevisRGBAPNG(_ pixels: [UInt8], width: Int, height: Int) throws -> Data {
+    guard pixels.count == width * height * 4,
+          let provider = CGDataProvider(data: Data(pixels) as CFData),
+          let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                              bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                              provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
+        throw WevisError("runtime", "Cannot build the warm-up image")
+    }
+    let bytes = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(bytes, "public.png" as CFString, 1, nil) else {
+        throw WevisError("runtime", "Cannot encode the warm-up image")
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else { throw WevisError("runtime", "Cannot encode the warm-up image") }
+    return bytes as Data
 }
 
 func wevisGrayPNG(_ data: Data, width: Int, height: Int) throws -> Data {

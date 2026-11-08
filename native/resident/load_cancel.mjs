@@ -7,7 +7,7 @@ import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
-const [binary, reference, requestPath, out] = process.argv.slice(2);
+const [binary, release, requestPath, out] = process.argv.slice(2);
 if (!out) throw new Error('load_cancel.mjs BINARY REFERENCE REQUEST OUTPUT_DIRECTORY');
 process.umask(0o077);
 fs.mkdirSync(out, { mode: 0o700 });
@@ -19,9 +19,9 @@ const log = fs.openSync(logPath, 'wx', 0o600);
 const hash = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 fs.writeFileSync(path.join(out, 'binding.json'), JSON.stringify({
   driverSHA256: hash(new URL(import.meta.url)), binary, binarySHA256: hash(binary),
-  reference, referenceSHA256: hash(reference), requestPath, requestSHA256: hash(requestPath),
+  release, requestPath, requestSHA256: hash(requestPath),
 }, null, 2), { flag: 'wx' });
-const child = spawn(binary, ['--reference', reference, '--socket', socket, '--idle-seconds=300', '--external-gpu-lock'], { stdio: ['ignore', 'ignore', log] });
+const child = spawn(binary, ['--release', release, '--socket', socket, '--idle-seconds=300', '--external-gpu-lock'], { stdio: ['ignore', 'ignore', log] });
 let childExit, timer, watch;
 const exited = new Promise(resolve => child.once('exit', (code, signal) => { childExit = { code, signal }; resolve(childExit); }));
 let watchFailure;

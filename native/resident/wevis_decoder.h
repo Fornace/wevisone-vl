@@ -32,9 +32,10 @@ public:
     // Load 296 FP32 tensors (9,511,460 parameters) from mask_decoder.safetensors via mmap.
     //
     // `cancellation`, when non-null, is the bound session's load flag: it is polled at the load
-    // boundaries and inside the safetensors digest loop. A requested flag unmaps the decoder
-    // artifact and returns false with an error that begins with "cancelled"; no digest or tensor
-    // table is ever published for a load that was abandoned.
+    // boundaries. A requested flag unmaps the decoder artifact and returns false with an error
+    // that begins with "cancelled"; no tensor table is ever published for an abandoned load.
+    // The file's identity is the release manifest written at publish; the load checks its
+    // structure (296 tensors, 9,511,460 parameters), never its content digest.
     bool load(
         const std::string & safetensors_path,
         const std::atomic<bool> * cancellation,
@@ -42,7 +43,6 @@ public:
     );
 
     bool is_loaded() const { return mapped_base_ != nullptr; }
-    const std::string & weights_sha256() const { return weights_sha256_; }
     size_t num_parameters() const { return num_parameters_; }
     size_t num_tensors() const { return num_tensors_; }
 
@@ -81,7 +81,6 @@ public:
 private:
     void * mapped_base_ = nullptr;
     size_t mapped_size_ = 0;
-    std::string weights_sha256_;
     size_t num_parameters_ = 0;
     size_t num_tensors_ = 0;
     struct TensorView {

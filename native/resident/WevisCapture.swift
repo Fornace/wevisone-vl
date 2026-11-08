@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import CWevis
 import Darwin
 
@@ -22,7 +21,7 @@ func retainedWevisCapture(root: URL, id: String, metadata: [String: Any], includ
           record["schema"] as? String == "wevisone-training-capture/v1",
           record["includes_native_features"] as? Bool == includeFeatures,
           let tensors = record["tensors"] as? [String:Any], let file = tensors["path"] as? String,
-          let digest = tensors["sha256"] as? String, let count = tensors["bytes"] as? Int else {
+          let count = tensors["bytes"] as? Int else {
         throw WevisError("capture", "Invalid sealed capture manifest")
     }
     for key in ["model", "image", "pixel_budget", "select", "source_box_px", "prefix_token_ids", "suffix_token_ids", "label_token_ids"] {
@@ -35,14 +34,17 @@ func retainedWevisCapture(root: URL, id: String, metadata: [String: Any], includ
     guard URL(fileURLWithPath:file).standardizedFileURL == directory.appendingPathComponent("teacher.safetensors").standardizedFileURL else {
         throw WevisError("capture", "Capture tensor path differs from its owning directory")
     }
-    let raw = try Data(contentsOf:URL(fileURLWithPath:file), options:.mappedIfSafe)
-    guard raw.count == count, wevisSHA256(raw) == digest else { throw WevisError("capture", "Sealed native tensor bytes changed") }
+    // The sealed record is the identity; a retained archive is admitted by its recorded size.
+    var tensorStat = stat()
+    guard stat(file, &tensorStat) == 0, (tensorStat.st_mode & S_IFMT) == S_IFREG, Int(tensorStat.st_size) == count else {
+        throw WevisError("capture", "Sealed native tensor archive is missing or changed size")
+    }
     let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
     guard fd >= 0 else { throw WevisError("capture_commit_uncertain", "Cannot reconcile capture directory durability") }
     let synced = fsync(fd)
     close(fd)
     guard synced == 0 else { throw WevisError("capture_commit_uncertain", "Cannot confirm capture directory durability") }
-    return ["path":manifest.path, "sha256":wevisSHA256(bytes), "tensors":tensors]
+    return ["path":manifest.path, "bytes":bytes.count, "tensors":tensors]
 }
 
 // Exact native tensor archive for the Step3 teacher consumer. No pixel changes or
@@ -119,7 +121,6 @@ func writeWevisCapture(_ native: wevis_training_capture_result, root: URL, id: S
     var json = try JSONSerialization.data(withJSONObject:header, options:[.sortedKeys])
     while json.count % 8 != 0 { json.append(0x20) }
     var prefix = UInt64(json.count).littleEndian
-    var hasher = SHA256()
     func append(_ bytes: UnsafeRawBufferPointer) throws {
         let chunkSize = 1 << 20
         for start in stride(from: 0, to: bytes.count, by: chunkSize) {
@@ -133,7 +134,6 @@ func writeWevisCapture(_ native: wevis_training_capture_result, root: URL, id: S
                 guard wrote > 0 else { throw WevisError("capture", "Tensor write failed: \(String(cString: strerror(errno)))") }
                 cursor += wrote
             }
-            hasher.update(data: Data(bytes:ptr, count:count))
         }
     }
     try withUnsafeBytes(of:&prefix) { try append($0) }
@@ -142,8 +142,7 @@ func writeWevisCapture(_ native: wevis_training_capture_result, root: URL, id: S
         try append(UnsafeRawBufferPointer(start:plane.pointer, count:plane.count*plane.elementBytes))
     }
     guard fsync(fd) == 0 else { throw WevisError("capture", "Capture fsync failed") }
-    let sha = hasher.finalize().map { String(format:"%02x", $0) }.joined()
-    let tensorRef: [String: Any] = ["path":target.path, "sha256":sha, "bytes":8+json.count+offset]
+    let tensorRef: [String: Any] = ["path":target.path, "bytes":8+json.count+offset]
     var record = metadata
     record["schema"] = "wevisone-training-capture/v1"
     record["tensors"] = tensorRef
@@ -171,5 +170,5 @@ func writeWevisCapture(_ native: wevis_training_capture_result, root: URL, id: S
     guard directorySync == 0 else {
         throw WevisError("capture_commit_uncertain", "Capture metadata linked but durability unconfirmed; reconcile this same capture id")
     }
-    return ["path":manifest.path, "sha256":wevisSHA256(encoded), "tensors":tensorRef]
+    return ["path":manifest.path, "bytes":encoded.count, "tensors":tensorRef]
 }

@@ -28,8 +28,9 @@
 // Sessions are not reentrant: the image cache and the session KV scratch belong to the
 // runtime, so a caller serialises its own calls (the same rule the Mask2Alpha engine states).
 //
-// Cached state is bound to what actually produced it. An image entry is keyed by the model
-// digest, the preprocessing identity below, the image digest and the pixel budget, and it records
+// Cached state is bound to what actually produced it. An image entry is keyed by the exact
+// encoded image bytes (compared byte for byte, never hashed), the preprocessing identity below
+// and the pixel budget, and it records
 // the exact system_and_vision_start token list its prefix KV was built from. The image-derived
 // half (ViT taps, 1024 canvas, geometry) is a pure function of that key, so the mask-decoder path
 // looks an entry up by the key alone and finds exactly one. A request whose prefix token list
@@ -54,7 +55,6 @@
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 
-#include <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -155,8 +155,6 @@ constexpr size_t kMaxCapturePatches =
     static_cast<size_t>(kAttentionKeyCapacity) * kMergeSize * kMergeSize;
 constexpr size_t kImageCacheCapacity = 4;
 
-const char *const kPinnedModelSha256 =
-    "5a843ab41b29946a712608a8f27e04149c5923d979d93973dac14ca4565f5f9e";
 constexpr size_t kPinnedTensorCount = 626;
 
 // Identity of the host-side preprocessing that produces every cached image plane: the CGBitmap
@@ -329,35 +327,6 @@ inline uint8_t clip8(double value) {
     if (rounded < 0) return 0;
     if (rounded > 255) return 255;
     return static_cast<uint8_t>(rounded);
-}
-
-// SHA-256 over `size` bytes. `cancellation`, when non-null, is the model-load flag: it is polled
-// per chunk so the 4.88 GB weights digest can be abandoned. Callers hashing request data pass
-// null and keep the previous behaviour.
-std::string sha256Hex(const void *bytes, size_t size, const std::atomic<bool> *cancellation) {
-    CC_SHA256_CTX context;
-    CC_SHA256_Init(&context);
-    const uint8_t *cursor = static_cast<const uint8_t *>(bytes);
-    for (;;) {
-        // Polled at every chunk boundary, including before the digest is finalised: a requested
-        // flag aborts the hash as a hard failure, so no digest is ever published for bytes the
-        // load did not read.
-        if (cancellation != nullptr && cancellation->load(std::memory_order_relaxed)) {
-            fail("cancelled: model weights sha256");
-        }
-        if (size == 0) break;
-        const CC_LONG chunk = static_cast<CC_LONG>(std::min<size_t>(size, size_t(1) << 24));
-        CC_SHA256_Update(&context, cursor, chunk);
-        cursor += chunk;
-        size -= chunk;
-    }
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(digest, &context);
-    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
-    for (int index = 0; index < CC_SHA256_DIGEST_LENGTH; ++index) {
-        snprintf(hex + index * 2, 3, "%02x", digest[index]);
-    }
-    return std::string(hex, CC_SHA256_DIGEST_LENGTH * 2);
 }
 
 using Clock = std::chrono::steady_clock;
@@ -1123,14 +1092,15 @@ struct WeVisTensorSlice {
 };
 
 struct WeVisImageCacheEntry {
-    // Identity of everything the image-derived planes depend on: the model digest, the
-    // preprocessing identity, the image digest and the pixel budget. Exactly one entry exists per
-    // key, so the mask-decoder lookup is unambiguous.
+    // Identity of everything the image-derived planes depend on: the entry's serial id, the
+    // preprocessing identity and the pixel budget. Lookups match the exact encoded bytes below;
+    // exactly one entry exists per (bytes, budget), so the mask-decoder lookup is unambiguous.
     std::string key;
+    uint64_t serial = 0;
+    std::vector<uint8_t> encoded;
     // Exact system_and_vision_start token list this entry's prefix KV was built from. A prefix
     // built for another token list is never reused: the entry is dropped and rebuilt.
     std::string prefixIdentity;
-    std::string imageSha256;
     int minPixels = 0;
     int maxPixels = 0;
     int sourceWidth = 0;
@@ -1177,12 +1147,9 @@ struct wevis::WeVisNativeRuntime::Impl {
     // Filled only by a bind that cannot use the shared archive buffer, so it stays logically
     // const while a bind records the staged copy.
     mutable std::unordered_map<std::string, id<MTLBuffer>> stagedTensors;
-    std::string modelSha256;
 
     // -- mask decoder --------------------------------------------------------------------
     WeVisMaskDecoder decoder;
-    std::string decoderSha256;
-    bool digestsVerified = false;
     bool loaded = false;
     double loadMilliseconds = 0.0;
 
@@ -1224,7 +1191,7 @@ struct wevis::WeVisNativeRuntime::Impl {
         tensors.clear();
     }
 
-    void openWeights(const std::string &path, bool verifyDigest) {
+    void openWeights(const std::string &path) {
         closeWeights();
         throwIfCancelled("model weights open");
         weightFd = ::open(path.c_str(), O_RDONLY);
@@ -1242,10 +1209,6 @@ struct wevis::WeVisNativeRuntime::Impl {
             weightBase = nullptr;
             weightMappingSize = 0;
             fail(path + ": mmap failed: " + strerror(errno));
-        }
-        modelSha256 = sha256Hex(weightBase, weightSize, cancellation);
-        if (verifyDigest && modelSha256 != kPinnedModelSha256) {
-            fail(path + ": sha256 " + modelSha256 + " != required " + kPinnedModelSha256);
         }
 
         uint64_t headerLength = 0;
@@ -2429,12 +2392,12 @@ struct wevis::WeVisNativeRuntime::Impl {
     }
 
     // ---------------------------------------------------------------------------------
-    // Image acquisition: digest, decode, smart_resize, patching, vision encode, prefix
+    // Image acquisition: cache match, decode, smart_resize, patching, vision encode, prefix
     // ---------------------------------------------------------------------------------
     void fillStats(ImagePrefixStats &stats, const WeVisImageCacheEntry &entry, bool visionHit,
                    bool prefixHit, double decodeImageMilliseconds, double visionMilliseconds,
                    double prefixMilliseconds) const {
-        stats.image_sha256 = entry.imageSha256;
+        stats.image_id = entry.serial;
         stats.src_width = entry.sourceWidth;
         stats.src_height = entry.sourceHeight;
         stats.target_width = entry.targetWidth;
@@ -2451,13 +2414,13 @@ struct wevis::WeVisNativeRuntime::Impl {
         stats.prefix_prefill_ms = prefixMilliseconds;
     }
 
-    // Identity of everything the cached image planes depend on. One runtime holds one immutable
-    // model, so the model digest is a constant here, but it is part of the key because the planes
-    // are only valid for those weights.
-    std::string imageIdentity(const std::string &digest, int minPixels, int maxPixels) const {
-        return modelSha256 + "|" + kPreprocessingIdentity + "|" + digest + "|"
+    // Identity of one cache entry's planes. One runtime holds one immutable model, so the model is
+    // not part of the key; the serial id distinguishes entries whose bytes differ.
+    static std::string imageIdentity(uint64_t id, int minPixels, int maxPixels) {
+        return "image:" + std::to_string(id) + "|" + kPreprocessingIdentity + "|"
             + std::to_string(minPixels) + "|" + std::to_string(maxPixels);
     }
+    uint64_t nextImageId = 0;
 
     // Exact token list the prefix KV was built from, spelled out rather than hashed so a mismatch
     // is diagnosable.
@@ -2477,12 +2440,12 @@ struct wevis::WeVisNativeRuntime::Impl {
                                        const std::vector<int32_t> &systemAndVisionStartTokens,
                                        ImagePrefixStats &stats) {
         const Clock::time_point start = Clock::now();
-        const std::string digest = sha256Hex(imageBytes, imageLength, nullptr);
-        const std::string key = imageIdentity(digest, minPixels, maxPixels);
         const std::string prefixIdentity = prefixTokenIdentity(systemAndVisionStartTokens);
         for (size_t index = 0; index < imageCache.size(); ++index) {
             WeVisImageCacheEntry &cached = imageCache[index];
-            if (cached.key != key) continue;
+            if (cached.minPixels != minPixels || cached.maxPixels != maxPixels
+                || cached.encoded.size() != imageLength
+                || memcmp(cached.encoded.data(), imageBytes, imageLength) != 0) continue;
             if (cached.prefixIdentity == prefixIdentity) {
                 cached.stamp = ++cacheStamp;
                 fillStats(stats, cached, true, true, 0.0, 0.0, 0.0);
@@ -2553,8 +2516,9 @@ struct wevis::WeVisNativeRuntime::Impl {
         const double decodeMilliseconds = millisecondsSince(start);
 
         WeVisImageCacheEntry entry;
-        entry.key = key;
-        entry.imageSha256 = digest;
+        entry.serial = ++nextImageId;
+        entry.key = imageIdentity(entry.serial, minPixels, maxPixels);
+        entry.encoded.assign(imageBytes, imageBytes + imageLength);
         entry.minPixels = minPixels;
         entry.maxPixels = maxPixels;
         entry.sourceWidth = image.width;
@@ -2891,15 +2855,14 @@ struct wevis::WeVisNativeRuntime::Impl {
     // Image-derived state only: the mask decoder never reads the prefix KV, so this lookup is
     // keyed by the image identity alone. Exactly one entry exists per key (acquireImage drops an
     // entry whose prefix token list no longer matches), so the match is unambiguous.
-    WeVisImageCacheEntry &findCachedImage(const std::string &digest, int minPixels, int maxPixels) {
-        const std::string key = imageIdentity(digest, minPixels, maxPixels);
+    WeVisImageCacheEntry &findCachedImage(uint64_t id, int minPixels, int maxPixels) {
         for (WeVisImageCacheEntry &cached : imageCache) {
-            if (cached.key == key) {
+            if (cached.serial == id && cached.minPixels == minPixels && cached.maxPixels == maxPixels) {
                 cached.stamp = ++cacheStamp;
                 return cached;
             }
         }
-        fail("no cached image for sha256 " + digest + " with min_pixels " + std::to_string(minPixels)
+        fail("no cached image " + std::to_string(id) + " with min_pixels " + std::to_string(minPixels)
              + " and max_pixels " + std::to_string(maxPixels));
     }
 };
@@ -2914,7 +2877,7 @@ wevis::WeVisNativeRuntime::~WeVisNativeRuntime() { delete impl_; }
 
 bool wevis::WeVisNativeRuntime::load(const std::string &modelSafetensorsPath,
                                      const std::string &metallibPath,
-                                     const std::string &decoderSafetensorsPath, bool verifyDigests,
+                                     const std::string &decoderSafetensorsPath,
                                      std::string &error) {
     @autoreleasepool {
         try {
@@ -2925,21 +2888,19 @@ bool wevis::WeVisNativeRuntime::load(const std::string &modelSafetensorsPath,
             impl_->sessionKeys = nil;
             impl_->sessionValues = nil;
             impl_->sessionCapacity = 0;
-            impl_->digestsVerified = false;
-            impl_->decoderSha256.clear();
             // A cold load can run for minutes; each boundary below is a point where the caller's
             // cancellation flag stops it before the next expensive phase starts.
             impl_->throwIfCancelled("session load start");
             impl_->openDevice(metallibPath);
             const double deviceMilliseconds = millisecondsSince(start);
             impl_->throwIfCancelled("model weights");
-            impl_->openWeights(modelSafetensorsPath, verifyDigests);
+            impl_->openWeights(modelSafetensorsPath);
             const double weightsMilliseconds = millisecondsSince(start) - deviceMilliseconds;
             impl_->throwIfCancelled("mask decoder");
             std::string decoderError;
             const bool decoderLoaded =
                 impl_->decoder.load(decoderSafetensorsPath, impl_->cancellation, decoderError);
-            fprintf(stderr, "WEVIS_LOAD_PHASES device_and_pipelines_ms=%.1f weights_map_and_sha256_ms=%.1f decoder_ms=%.1f\n",
+            fprintf(stderr, "WEVIS_LOAD_PHASES device_and_pipelines_ms=%.1f weights_map_ms=%.1f decoder_ms=%.1f\n",
                     deviceMilliseconds, weightsMilliseconds,
                     millisecondsSince(start) - deviceMilliseconds - weightsMilliseconds);
             if (!decoderLoaded) {
@@ -2954,8 +2915,6 @@ bool wevis::WeVisNativeRuntime::load(const std::string &modelSafetensorsPath,
                 return false;
             }
             impl_->throwIfCancelled("session ready");
-            impl_->decoderSha256 = impl_->decoder.weights_sha256();
-            impl_->digestsVerified = verifyDigests;
             impl_->loadMilliseconds = millisecondsSince(start);
             impl_->loaded = true;
             return true;
@@ -2974,21 +2933,6 @@ std::string wevis::WeVisNativeRuntime::device_name() const {
     if (impl_ == nullptr || impl_->device == nil) return std::string();
     const char *name = impl_->device.name.UTF8String;
     return name != nullptr ? std::string(name) : std::string();
-}
-
-std::string wevis::WeVisNativeRuntime::model_sha256() const {
-    return impl_ != nullptr ? impl_->modelSha256 : std::string();
-}
-
-std::string wevis::WeVisNativeRuntime::decoder_sha256() const {
-    if (impl_ == nullptr || impl_->decoderSha256.empty()) {
-        return impl_ != nullptr ? impl_->decoder.weights_sha256() : std::string();
-    }
-    return impl_->decoderSha256;
-}
-
-bool wevis::WeVisNativeRuntime::digests_verified() const {
-    return impl_ != nullptr && impl_->digestsVerified;
 }
 
 double wevis::WeVisNativeRuntime::load_ms() const {
@@ -3654,10 +3598,7 @@ bool wevis::WeVisNativeRuntime::matte_forward_with_capture(
                 // are copies because the cache entry stays resident for the next call.
                 impl_->throwIfCancelled("before training capture copy");
                 capture->prefix = out.prefix;
-                capture->model_sha256 = impl_->modelSha256;
-                capture->decoder_sha256 = impl_->decoderSha256;
                 capture->preprocessing_identity = kPreprocessingIdentity;
-                capture->digests_verified = impl_->digestsVerified;
                 capture->canvas = kCanvas;
                 capture->tap_count = 4;
                 capture->tap_channels = kVisionHidden;
@@ -4052,7 +3993,7 @@ bool wevis::WeVisNativeRuntime::score_candidate_likelihood_one_forward(
 }
 
 bool wevis::WeVisNativeRuntime::decode_masks_for_cached_image(
-    const std::string &image_sha256, int min_pixels, int max_pixels, int src_width, int src_height,
+    uint64_t image_id, int min_pixels, int max_pixels, int src_width, int src_height,
     const float *t_seg, const float *boxes01, int num_queries, DecoderOutput &decoder_out,
     std::vector<std::vector<uint8_t>> &alphas_u8, std::string &error) {
     @autoreleasepool {
@@ -4061,7 +4002,7 @@ bool wevis::WeVisNativeRuntime::decode_masks_for_cached_image(
             if (num_queries < 1) fail("num_queries must be positive");
             if (t_seg == nullptr || boxes01 == nullptr) fail("t_seg and boxes01 must not be null");
             WeVisImageCacheEntry &entry =
-                impl_->findCachedImage(image_sha256, min_pixels, max_pixels);
+                impl_->findCachedImage(image_id, min_pixels, max_pixels);
             if (src_width != entry.sourceWidth || src_height != entry.sourceHeight) {
                 fail("cached image is " + std::to_string(entry.sourceWidth) + "x"
                      + std::to_string(entry.sourceHeight) + ", the request says "

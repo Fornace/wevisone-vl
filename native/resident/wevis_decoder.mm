@@ -13,7 +13,6 @@
 #include "wevis_decoder.h"
 
 #include <Accelerate/Accelerate.h>
-#include <CommonCrypto/CommonCrypto.h>
 
 // The classic CBLAS entry points are still the only ones exported without
 // ACCELERATE_NEW_LAPACK; their deprecation notices are noise here.
@@ -67,8 +66,6 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 constexpr float kInvSqrt2 = 0.70710678118654752440f;
 constexpr size_t kExpectedTensors = 296;
 constexpr size_t kExpectedParams = 9511460;
-constexpr const char * kExpectedSha256 =
-    "91a77cebbf7dd74deaad7185ebe04bb3b9777af5411eee3eaf4b811f8b4d1d70";
 
 template <class... A>
 std::string fmt(const char * f, A... a) {
@@ -242,34 +239,6 @@ struct JsonReader {
     }
 };
 
-// SHA-256 over `len` bytes. `cancellation`, when non-null, is polled at every chunk boundary
-// including before the digest is finalised: a requested flag throws instead of returning a digest
-// for bytes the load did not read.
-std::string sha256_hex(const void * data, size_t len, const std::atomic<bool> * cancellation) {
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    const unsigned char * p = static_cast<const unsigned char *>(data);
-    size_t left = len;
-    for (;;) {
-        if (cancellation != nullptr && cancellation->load(std::memory_order_relaxed)) {
-            throw std::runtime_error("cancelled: decoder safetensors sha256");
-        }
-        if (left == 0) break;
-        const CC_LONG chunk = static_cast<CC_LONG>(left > (1u << 24) ? (1u << 24) : left);
-        CC_SHA256_Update(&ctx, p, chunk);
-        p += chunk;
-        left -= chunk;
-    }
-    CC_SHA256_Final(digest, &ctx);
-    static const char * hex = "0123456789abcdef";
-    std::string out(CC_SHA256_DIGEST_LENGTH * 2, '0');
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
-        out[2 * i] = hex[digest[i] >> 4];
-        out[2 * i + 1] = hex[digest[i] & 0x0F];
-    }
-    return out;
-}
 
 // ---------------------------------------------------------------------------
 // Activations, channel-major [C][H][W].
@@ -1585,7 +1554,6 @@ bool WeVisMaskDecoder::load(const std::string & safetensors_path,
     mapped_size_ = 0;
     num_parameters_ = 0;
     num_tensors_ = 0;
-    weights_sha256_.clear();
 
     // A cold open maps and hashes the model before this runs; the caller's flag stops the
     // decoder phase here instead of after the artifact is fully read.
@@ -1718,17 +1686,11 @@ bool WeVisMaskDecoder::load(const std::string & safetensors_path,
             throw std::runtime_error("wevis_decoder: expected 9511460 parameters, found " +
                                      std::to_string(params));
         }
-        const std::string digest = sha256_hex(base, size, cancellation);
-        if (digest != kExpectedSha256) {
-            throw std::runtime_error("wevis_decoder: safetensors sha256 " + digest +
-                                     " does not match the released artifact " + kExpectedSha256);
-        }
         if (cancellation != nullptr && cancellation->load(std::memory_order_relaxed)) {
             throw std::runtime_error("cancelled: decoder load");
         }
         num_parameters_ = params;
         num_tensors_ = impl.table.entries.size();
-        weights_sha256_ = digest;
     } catch (const std::exception & e) {
         error = e.what();
         ok = false;

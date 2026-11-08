@@ -13,9 +13,16 @@ final class WevisOperation: @unchecked Sendable {
     var cancelled: Bool { wevis_cancel_is_requested(cancellation) }
 }
 
-// Both consumers use the same producer process. Work serialization includes loading,
-// GPU dispatch, decoder and joined cancellation, not merely accepting the socket.
+// One shared service per user. Imagineer and Eugeny both connect to the same socket; the first
+// client that finds no live socket starts this process detached, and a second instance that
+// loses the singleton lock exits at once. Work serialization includes loading, GPU dispatch,
+// decoder and joined cancellation, not merely accepting the socket. After idleSeconds without a
+// request the process unloads, removes its socket and exits; the next client starts it again.
 final class WevisService: @unchecked Sendable {
+    static var defaultSocket: String {
+        NSHomeDirectory() + "/Library/Application Support/WeVis/resident.sock"
+    }
+
     let model: WevisResident
     let work = DispatchQueue(label: "wevisone.resident.serial", qos: .utility)
     let socketPath: String
@@ -32,23 +39,57 @@ final class WevisService: @unchecked Sendable {
     private var idle: DispatchSourceTimer?
     private var pressure: DispatchSourceMemoryPressure?
 
-    init(reference: URL, socket: String, externalGPULock: Bool, idleSeconds: Double) {
-        model = WevisResident(referenceURL: reference)
+    init(release: URL, socket: String, externalGPULock: Bool, idleSeconds: Double) {
+        model = WevisResident(releaseURL: release)
         socketPath = socket; self.externalGPULock = externalGPULock; self.idleSeconds = idleSeconds
     }
 
+    // Singleton: the lock beside the socket is held for this process lifetime (the kernel
+    // releases it at exit). Only the holder binds, so a socket path left by a dead holder is
+    // stale and is replaced. Returns false when another live instance already serves.
+    private func acquireSingleton() throws -> Bool {
+        let fd = open(socketPath + ".lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw WevisError("socket", "Cannot open \(socketPath).lock: \(String(cString: strerror(errno)))") }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR else { close(fd); throw WevisError("socket", "Singleton lock failed: \(String(cString: strerror(errno)))") }
+            if Self.connectable(socketPath) { close(fd); return false }
+            // The holder may be between removing its socket and exiting; wait for it.
+            guard ContinuousClock.now < deadline else { close(fd); throw WevisError("socket", "Another instance holds \(socketPath).lock without serving") }
+            usleep(50_000)
+        }
+        let pid = Data("\(getpid())\n".utf8)
+        _ = ftruncate(fd, 0); _ = pid.withUnsafeBytes { pwrite(fd, $0.baseAddress, $0.count, 0) }
+        singletonFD = fd
+        return true
+    }
+    private var singletonFD: Int32 = -1
+
+    static func connectable(_ path: String) -> Bool {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var address = sockaddr_un()
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { return false }
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes + [0]) }
+        return withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        } == 0
+    }
+
     private func openListener() throws {
-        let parent = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
-        let fm = FileManager.default
-        try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var s = stat()
-        guard lstat(parent.path, &s) == 0, (s.st_mode & S_IFMT) == S_IFDIR, s.st_uid == getuid(), (s.st_mode & 0o077) == 0 else {
-            throw WevisError("socket", "Socket parent must be an owned private directory: \(parent.path)")
-        }
         if lstat(socketPath, &s) == 0 {
-            throw WevisError("socket_exists", "Refusing existing path \(socketPath) uid=\(s.st_uid) inode=\(s.st_ino); the owning process must retire it")
+            guard (s.st_mode & S_IFMT) == S_IFSOCK, s.st_uid == getuid(), unlink(socketPath) == 0 else {
+                throw WevisError("socket_exists", "Refusing to replace \(socketPath): not a stale socket of this user")
+            }
+            fputs("WEVIS_STALE_SOCKET_REPLACED \(socketPath)\n", stderr)
+        } else {
+            guard errno == ENOENT else { throw WevisError("socket", String(cString: strerror(errno))) }
         }
-        guard errno == ENOENT else { throw WevisError("socket", String(cString: strerror(errno))) }
         let bytes = Array(socketPath.utf8)
         var address = sockaddr_un()
         guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { throw WevisError("socket", "Unix socket path is too long") }
@@ -74,18 +115,44 @@ final class WevisService: @unchecked Sendable {
         listener = fd; installed = true
     }
 
-    func serve() throws {
+    // Returns false when another instance already serves this socket.
+    func serve() throws -> Bool {
         state.lock()
         defer { state.unlock() }
         guard !stopped else { throw WevisError("shutdown", "Service is shutting down") }
+        let parent = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var s = stat()
+        guard lstat(parent.path, &s) == 0, (s.st_mode & S_IFMT) == S_IFDIR, s.st_uid == getuid(), (s.st_mode & 0o077) == 0 else {
+            throw WevisError("socket", "Socket parent must be an owned private directory: \(parent.path)")
+        }
+        guard try acquireSingleton() else { return false }
         try openListener()
+        lastUse = .now
         let idle = DispatchSource.makeTimerSource(queue: work)
-        idle.schedule(deadline: .now() + idleSeconds, repeating: idleSeconds)
+        let tick = min(idleSeconds, 15)
+        idle.schedule(deadline: .now() + tick, repeating: tick)
         idle.setEventHandler { [weak self] in
             guard let self else { return }
-            if lastUse.duration(to: .now) >= .seconds(idleSeconds) { model.unload() }
+            state.lock(); let busy = activeClient != nil || stopped; state.unlock()
+            guard !busy, lastUse.duration(to: .now) >= .seconds(idleSeconds) else { return }
+            fputs("WEVIS_IDLE_EXIT after \(Int(idleSeconds)) s\n", stderr)
+            // shutdown() joins the work queue, so it runs off it.
+            DispatchQueue.global(qos: .utility).async { self.shutdown(); exit(0) }
         }
         self.idle = idle; idle.resume()
+        // Load now, so a client that started this process finds the model loading or ready.
+        work.async { [self] in
+            guard let op = try? WevisOperation() else { return }
+            state.lock(); let key = UUID(); operations[key] = op; state.unlock()
+            defer { state.lock(); operations.removeValue(forKey: key); state.unlock() }
+            do {
+                let lockFD = try gpuLease(op)
+                defer { if lockFD >= 0 { ftruncate(lockFD, 0); flock(lockFD, LOCK_UN); close(lockFD) } }
+                try model.load(cancellation: op.cancellation)
+            } catch { fputs("WeVis preload failed: \(error)\n", stderr) }
+            lastUse = .now
+        }
         let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: work)
         pressure.setEventHandler { [weak self] in self?.model.unload() }
         self.pressure = pressure; pressure.resume()
@@ -125,11 +192,13 @@ final class WevisService: @unchecked Sendable {
                 if stopped { close(client); state.unlock(); break }
                 activeClient = client
                 state.unlock()
+                work.async { [self] in lastUse = .now }
                 // Serial transport admission keeps subsequent image-sized requests in the
                 // listen backlog. Shutdown wakes and joins even a partially read request.
                 handle(client)
             }
         }
+        return true
     }
 
     func shutdown() {
@@ -168,8 +237,10 @@ final class WevisService: @unchecked Sendable {
             var bytes = [UInt8](repeating: 0, count: 128)
             let n = pread(fd, &bytes, bytes.count, 0)
             close(fd)
+            // The recorded holder is this process group, or a process in it (a harness that
+            // records the app it launched beside this service).
             guard n > 0, let first = String(decoding: bytes.prefix(n), as: UTF8.self).split(separator: "\n").first,
-                  let group = Int32(first), group == getpgrp() else {
+                  let holder = Int32(first), holder == getpgrp() || getpgid(holder) == getpgrp() else {
                 throw WevisError("gpu_lock", "External GPU lock does not belong to this process group")
             }
             return -1
@@ -291,14 +362,22 @@ final class WevisService: @unchecked Sendable {
 @main struct WevisServiceMain {
     static func main() {
         do {
-            let args = Array(CommandLine.arguments.dropFirst())
-            guard args.count == 5 || args.count == 6,
-                  args[0] == "--reference", args[2] == "--socket", args[4].hasPrefix("--idle-seconds="),
-                  let seconds = Double(args[4].dropFirst("--idle-seconds=".count)), seconds.isFinite, seconds > 0,
-                  args.count == 5 || args[5] == "--external-gpu-lock" else {
-                throw WevisError("usage", "wevisone-resident --reference FILE --socket PATH --idle-seconds=N [--external-gpu-lock]")
+            let usage = WevisError("usage", "wevisone-resident --release DIR [--socket PATH] [--idle-seconds=N] [--external-gpu-lock]")
+            var args = Array(CommandLine.arguments.dropFirst())[...]
+            var release: String?, socket = WevisService.defaultSocket, seconds = 900.0, external = false
+            while let arg = args.popFirst() {
+                switch arg {
+                case "--release": guard let v = args.popFirst() else { throw usage }; release = v
+                case "--socket": guard let v = args.popFirst(), v.hasPrefix("/") else { throw usage }; socket = v
+                case "--external-gpu-lock": external = true
+                default:
+                    guard arg.hasPrefix("--idle-seconds="), let v = Double(arg.dropFirst("--idle-seconds=".count)),
+                          v.isFinite, v > 0 else { throw usage }
+                    seconds = v
+                }
             }
-            let service = WevisService(reference: URL(fileURLWithPath: args[1]), socket: args[3], externalGPULock: args.count == 6, idleSeconds: seconds)
+            guard let release else { throw usage }
+            let service = WevisService(release: URL(fileURLWithPath: release), socket: socket, externalGPULock: external, idleSeconds: seconds)
             let signalQueue = DispatchQueue(label: "wevisone.resident.signals")
             let signals = [SIGINT, SIGTERM].map { number -> DispatchSourceSignal in
                 signal(number, SIG_IGN)
@@ -306,7 +385,10 @@ final class WevisService: @unchecked Sendable {
                 source.setEventHandler(handler: { @Sendable in service.shutdown(); exit(128 + number) })
                 source.resume(); return source
             }
-            try service.serve()
+            guard try service.serve() else {
+                fputs("WEVIS_ALREADY_SERVING \(socket)\n", stderr)
+                exit(0)
+            }
             withExtendedLifetime(signals) { dispatchMain() }
         } catch {
             fputs("wevisone-resident: \(error)\n", stderr)

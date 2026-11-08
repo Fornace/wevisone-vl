@@ -50,7 +50,7 @@ typedef struct wevis_session wevis_session;
 typedef struct wevis_cancel_token wevis_cancel_token;
 
 typedef struct {
-    char image_sha256[65];
+    uint64_t image_id; // image cache entry, the handle wevis_session_decode_masks takes
     int32_t src_width;
     int32_t src_height;
     int32_t target_width;
@@ -173,18 +173,13 @@ typedef struct {
 // - alpha_u8: [alpha_width * alpha_height] at the source image size, byte-identical to what
 //   wevis_session_matte_one_forward returns for the same inputs.
 //
-// The identity fields name the exact bytes and preprocessing chain that produced the tensors, so
-// a capture can be rejected when it does not belong to the weights it will train. The unsuffixed
-// model and decoder digests are the same values wevis_session_model_sha256 and
-// wevis_session_decoder_sha256 report, recorded here so one result carries its own provenance.
+// The preprocessing identity names the chain that produced the tensors; the model and decoder
+// identity is the release manifest the producer was started with (digests recorded at publish).
 // aux and coarse decoder diagnostics (S/2) are deliberately not published: the training target is
 // the full-resolution canvas above.
 typedef struct {
     wevis_prefix_stats prefix;
-    char model_sha256[65];
-    char decoder_sha256[65];
     char preprocessing_identity[256];
-    bool digests_verified;
 
     int32_t canvas;         // WEVIS_CAPTURE_CANVAS_SIDE
     int32_t rgb_canvas_count; // WEVIS_CAPTURE_RGB_CHANNELS * canvas * canvas
@@ -287,19 +282,19 @@ bool wevis_session_set_cancel(
 
 // Open a session. Every path must be non-null and non-empty.
 //
+// No file content is hashed: identity is the release manifest written at publish, and the load
+// checks only structure (tensor table, counts, dtypes, byte extents).
+//
 // `cancel_token` may be null. When it is not, its flag is bound to the new session before the
-// model is mapped and hashed and before the decoder is mapped and hashed, so another thread can
-// abandon a cold load instead of waiting for both digests to finish. The flag is polled at the
-// load boundaries and inside both digest loops; a requested flag releases whatever that load
-// mapped and fails the call with an error that begins with "cancelled", never with a digest for
-// bytes the load did not read. The session keeps the token's flag alive, so destroying the token
+// model and decoder are mapped, so another thread can abandon a cold load. The flag is polled at
+// the load boundaries; a requested flag releases whatever that load mapped and fails the call
+// with an error that begins with "cancelled". The session keeps the token's flag alive, so destroying the token
 // while the load runs leaves no dangling pointer, and the binding stays installed after a
 // successful open until `wevis_session_set_cancel` replaces or clears it.
 bool wevis_session_open(
     const char * model_safetensors_path,
     const char * metallib_path,
     const char * decoder_safetensors_path,
-    bool verify_digests,
     const wevis_cancel_token * cancel_token,
     wevis_session ** out_session,
     char * error_buf,
@@ -308,9 +303,6 @@ bool wevis_session_open(
 
 void wevis_session_close(wevis_session * session);
 const char * wevis_session_device(const wevis_session * session);
-const char * wevis_session_model_sha256(const wevis_session * session);
-const char * wevis_session_decoder_sha256(const wevis_session * session);
-bool wevis_session_digests_verified(const wevis_session * session);
 double wevis_session_load_ms(const wevis_session * session);
 void wevis_session_clear_cache(wevis_session * session);
 
@@ -346,7 +338,7 @@ void wevis_free_generate_result(wevis_generate_result * result);
 // output is not written.
 bool wevis_session_decode_masks(
     wevis_session * session,
-    const char * image_sha256,
+    uint64_t image_id,
     int32_t min_pixels,
     int32_t max_pixels,
     int32_t src_width,

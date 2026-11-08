@@ -3,17 +3,17 @@ import Foundation
 import Darwin
 
 // The producer process serializes access to this model owner. A consumer never links or
-// loads another copy. One explicit immutable reference binds its weights and settings.
+// loads another copy. One explicit immutable release binds its weights and settings.
 final class WevisResident: @unchecked Sendable {
-    let referenceURL: URL
+    let releaseURL: URL
     private let captureRoot: URL?
     private var session: OpaquePointer?
-    private var snapshot: WevisReference.Loaded?
+    private var snapshot: WevisRelease?
     private var tokenizer: TextBPETokenizer?
     private var prefixTokens: [Int32] = []
 
-    init(referenceURL: URL) {
-        self.referenceURL = referenceURL
+    init(releaseURL: URL) {
+        self.releaseURL = releaseURL
         self.captureRoot = ProcessInfo.processInfo.environment["WEVISONE_CAPTURE_ROOT"].map { URL(fileURLWithPath:$0, isDirectory:true) }
     }
     deinit { unload() }
@@ -23,11 +23,17 @@ final class WevisResident: @unchecked Sendable {
         session = nil; snapshot = nil; tokenizer = nil; prefixTokens = []
     }
 
-    private func load(cancellation: OpaquePointer) throws -> (OpaquePointer, TextBPETokenizer, WevisReference.Loaded) {
+    var isLoaded: Bool { session != nil }
+
+    // Loads the release and pays every first-touch cost here rather than in the first request:
+    // one synthetic generation wires the 4.88 GB weight mapping into the GPU, builds the lazy
+    // pipelines and grows the pooled and session KV buffers; its cache entry is then dropped.
+    @discardableResult
+    func load(cancellation: OpaquePointer) throws -> (OpaquePointer, TextBPETokenizer, WevisRelease) {
         if let session, let tokenizer, let snapshot { return (session, tokenizer, snapshot) }
         guard !wevis_cancel_is_requested(cancellation) else { throw WevisError("cancelled", "Client disconnected before model load") }
-        let snap = try WevisReference.load(referenceURL)
-        guard let decoderURL = snap.decoderURL else { throw WevisError("reference", "Native runtime needs its bound decoder archive") }
+        let snap = try WevisRelease.load(releaseURL)
+        let decoderURL = snap.decoderURL
         let tokJSON = try JSONSerialization.jsonObject(with: snap.tokenizerData) as? [String: Any]
         guard let pretok = tokJSON?["pre_tokenizer"] as? [String: Any],
               let steps = pretok["pretokenizers"] as? [[String: Any]],
@@ -58,40 +64,77 @@ final class WevisResident: @unchecked Sendable {
         var opened: OpaquePointer?
         var error = [CChar](repeating: 0, count: 2048)
         fputs("WEVIS_LOAD_MODEL_BEGIN\n", stderr)
+        let loadStart = ContinuousClock.now
         let ok = wevis_session_open(snap.weightsURL.path, snap.metallibURL.path,
-                                    decoderURL.path, true, cancellation, &opened, &error, error.count)
+                                    decoderURL.path, cancellation, &opened, &error, error.count)
         guard ok, let opened else {
             let cancelled = wevis_cancel_is_requested(cancellation)
             if cancelled { fputs("WEVIS_LOAD_CANCELLED\n", stderr) }
             throw WevisError(cancelled ? "cancelled" : "runtime", wevisErrorText(error))
         }
-        let actualModel = String(cString: wevis_session_model_sha256(opened))
-        let actualDecoder = String(cString: wevis_session_decoder_sha256(opened))
-        guard actualModel == snap.reference.weights.sha256,
-              snap.reference.decoder == nil || actualDecoder == snap.reference.decoder?.sha256 else {
-            wevis_session_close(opened)
-            throw WevisError("identity", "Mapped weights differ from the bound reference")
-        }
+        let openMS = elapsed(loadStart)
+        do { try warm(opened, tok: tok, prefix: ids, generation: snap.generation, cancellation: cancellation) }
+        catch { wevis_session_close(opened); throw error }
         guard !wevis_cancel_is_requested(cancellation) else {
             wevis_session_close(opened)
             throw WevisError("cancelled", "Client disconnected after model load")
         }
+        loadedMS = elapsed(loadStart)
+        fputs(String(format: "WEVIS_LOADED open_ms=%.1f warm_ms=%.1f\n", openMS, loadedMS - openMS), stderr)
         session = opened; snapshot = snap; tokenizer = tok; prefixTokens = ids
         return (opened, tok, snap)
     }
+    private var loadedMS = 0.0
 
-    private func identity(_ sess: OpaquePointer, _ snap: WevisReference.Loaded) -> [String: Any] {
-        ["model_id": snap.reference.model_id, "reference_sha256": snap.sha256,
-         "reference": snap.url.path, "safetensors_sha256": String(cString: wevis_session_model_sha256(sess)),
-         "decoder_sha256": String(cString: wevis_session_decoder_sha256(sess)),
-         "metallib_sha256": snap.reference.metallib.sha256,
-         "tokenizer_sha256": snap.reference.tokenizer.sha256,
-         "generation_sha256": snap.reference.generation.sha256,
-         "preprocessing_id": snap.reference.preprocessing_id,
-         "digests_verified": wevis_session_digests_verified(sess),
+    private func warm(_ sess: OpaquePointer, tok: TextBPETokenizer, prefix: [Int32], generation gen: WevisGeneration,
+                      cancellation: OpaquePointer) throws {
+        // A textured image at the full pixel budget, so pools and KV reach the size real requests use.
+        let side = 1024
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        for y in 0..<side { for x in 0..<side {
+            let o = (y * side + x) * 4
+            pixels[o] = UInt8((x * 255) / side); pixels[o + 1] = UInt8((y * 255) / side)
+            pixels[o + 2] = UInt8(((x ^ y) & 0xFF)); pixels[o + 3] = 255
+        } }
+        let png = try wevisRGBAPNG(pixels, width: side, height: side)
+        let suffix = try tok.encode("<|vision_end|>\(try wevisPrompt(task: "referring", select: "the object", boxes: [], width: side, height: side))<|im_end|>\n<|im_start|>assistant\n").map(Int32.init)
+        let draft = try tok.encode("<ref>the object</ref><box>").map(Int32.init)
+        guard wevis_session_set_cancel(sess, cancellation) else { throw WevisError("runtime", "Cannot bind cancellation to native session") }
+        defer { _ = wevis_session_set_cancel(sess, nil) }
+        var native = wevis_generate_result()
+        var error = [CChar](repeating: 0, count: 2048)
+        let ok = png.withUnsafeBytes { bytes in
+            prefix.withUnsafeBufferPointer { prefix in
+                suffix.withUnsafeBufferPointer { suffix in
+                    draft.withUnsafeBufferPointer { draft in
+                        wevis_session_generate(sess, bytes.bindMemory(to: UInt8.self).baseAddress, png.count,
+                            prefix.baseAddress, prefix.count, suffix.baseAddress, suffix.count,
+                            gen.min_pixels, gen.max_pixels, 24, gen.repetition_penalty, gen.exempt_coord_penalty, false,
+                            draft.baseAddress, draft.count, &native, &error, error.count)
+                    }
+                }
+            }
+        }
+        wevis_free_generate_result(&native)
+        wevis_session_clear_cache(sess)
+        guard ok else {
+            throw WevisError(wevis_cancel_is_requested(cancellation) ? "cancelled" : "runtime", "Load warm-up failed: \(wevisErrorText(error))")
+        }
+    }
+
+    // Identity is the release manifest recorded at publish. The producer admitted each listed
+    // file by its byte size and hashed nothing.
+    private func identity(_ sess: OpaquePointer, _ snap: WevisRelease) -> [String: Any] {
+        let roles = snap.manifest.roles
+        return ["model_id": snap.manifest.model_id, "release": snap.manifest.store,
+         "manifest": snap.manifestURL.path, "admission": "manifest_byte_sizes",
+         "weights_blake3": snap.blake3(roles.weights), "decoder_blake3": snap.blake3(roles.decoder),
+         "metallib_blake3": snap.blake3(roles.metallib), "tokenizer_blake3": snap.blake3(roles.tokenizer),
+         "generation_blake3": snap.blake3(roles.generation),
+         "preprocessing_id": snap.manifest.preprocessing_id,
          "device": String(cString: wevis_session_device(sess)), "shader_language": "Metal4.1",
          "queue": "MTLCommandQueue-tracked-resources", "decoder_execution": "Accelerate-FP32-CPU",
-         "upstream": snap.reference.upstream]
+         "upstream": snap.manifest.upstream]
     }
 
     private func vision(_ p: wevis_prefix_stats) -> [String: Any] {
@@ -106,7 +149,6 @@ final class WevisResident: @unchecked Sendable {
         let data: Data
         let width: Int
         let height: Int
-        let imageSHA: String
         let task: String
         let select: String
         let referenceBoxes: [[Double]]
@@ -126,7 +168,6 @@ final class WevisResident: @unchecked Sendable {
         guard width <= Int(Int32.max), height <= Int(Int32.max), width <= Int.max / height else {
             throw WevisError("invalid_request", "Image dimensions do not fit the native ABI")
         }
-        let imageSHA = wevisSHA256(data)
         let task: String
         if let raw = request["task"] {
             guard let text = raw as? String else { throw WevisError("invalid_request", "task must be a string") }
@@ -205,7 +246,7 @@ final class WevisResident: @unchecked Sendable {
         if let raw = request["exempt_coord_penalty"] { _ = try wevisBool(raw, name: "exempt_coord_penalty") }
         let promptTask = primitive.map { ["presence", "box_likelihood"].contains($0) ? "referring" : "matting" } ?? task
         let prompt = try wevisPrompt(task: promptTask, select: select, boxes: referenceBoxes, width: width, height: height)
-        return Prepared(data: data, width: width, height: height, imageSHA: imageSHA,
+        return Prepared(data: data, width: width, height: height,
                         task: task, select: select, referenceBoxes: referenceBoxes, prompt: prompt)
     }
 
@@ -213,7 +254,7 @@ final class WevisResident: @unchecked Sendable {
     // operation is joined before this method returns and the next request starts.
     func execute(_ request: [String: Any], prepared: Prepared, cancellation: OpaquePointer) throws -> [String: Any] {
         let start = ContinuousClock.now
-        let data = prepared.data, width = prepared.width, height = prepared.height, imageSHA = prepared.imageSHA
+        let data = prepared.data, width = prepared.width, height = prepared.height
         let task = prepared.task, select = prepared.select, referenceBoxes = prepared.referenceBoxes, prompt = prepared.prompt
         let (sess, tok, snap) = try load(cancellation: cancellation)
         guard wevis_session_set_cancel(sess, cancellation) else {
@@ -237,11 +278,10 @@ final class WevisResident: @unchecked Sendable {
         if let raw = request["primitive"] {
             guard let primitive = raw as? String else { throw WevisError("invalid_request", "primitive must be a string") }
             return try primitiveResult(primitive, request: request, data: data, width: width, height: height,
-                                       imageSHA: imageSHA, select: select, suffix: suffix, maxPixels: maxPixels,
+                                       select: select, suffix: suffix, maxPixels: maxPixels,
                                        sess: sess, tok: tok, snap: snap, start: start, cancellation: cancellation)
         }
         let needsMasks = task == "segmentation" || task == "matting"
-        guard !needsMasks || snap.decoderURL != nil else { throw WevisError("unavailable", "This reference has no WeVis mask decoder") }
         // The released answer head echoes the selector; the runtime verifies it as a draft.
         let draft = select.isEmpty ? [] : try tok.encode("<ref>\(select)</ref><box>").map(Int32.init)
         var native = wevis_generate_result()
@@ -318,7 +358,7 @@ final class WevisResident: @unchecked Sendable {
             var alpha: UnsafeMutablePointer<UInt8>?
             var fg = [Float](repeating: 0, count: ordered.count), soft = fg
             let decoded = coords.withUnsafeBufferPointer { coords in
-                wevis_session_decode_masks(sess, imageSHA, gen.min_pixels, maxPixels, Int32(width), Int32(height),
+                wevis_session_decode_masks(sess, native.prefix.image_id, gen.min_pixels, maxPixels, Int32(width), Int32(height),
                     states, coords.baseAddress, Int32(ordered.count), &alpha, &fg, &soft, &decoderMS, &error, error.count)
             }
             guard decoded, let alpha else {
@@ -335,7 +375,7 @@ final class WevisResident: @unchecked Sendable {
             }
         }
         var echoed: [String: Any] = ["task": task, "select": select,
-            "image": ["width": width, "height": height, "sha256": imageSHA],
+            "image": ["width": width, "height": height, "bytes": data.count],
             "prompt": "<|im_start|>system\n\(gen.system_prompt)<|im_end|>\n<|im_start|>user\n<__media__>\(prompt)<|im_end|>\n<|im_start|>assistant\n"]
         if !referenceBoxes.isEmpty { echoed["reference_boxes"] = referenceBoxes }
         return ["schema": "wevisone-ground/v1", "ok": true,
@@ -346,7 +386,7 @@ final class WevisResident: @unchecked Sendable {
                          "repetition_penalty": gen.repetition_penalty, "exempt_coord_penalty": exempt],
             "tokens": ["generated": ids.count, "ids": ids, "stop_included_ids": rawIDs],
             "timing": ["request_wall_ms": elapsed(start), "runtime_ms": native.total_ms,
-                       "loaded_session_ms": wevis_session_load_ms(sess), "decode_image_ms": native.prefix.decode_image_ms,
+                       "loaded_session_ms": loadedMS, "decode_image_ms": native.prefix.decode_image_ms,
                        "vision_encode_ms": native.prefix.vision_encode_ms, "prefix_prefill_ms": native.prefix.prefix_prefill_ms,
                        "suffix_prefill_ms": native.suffix_prefill_ms, "decode_ms": native.decode_ms,
                        "decode_wall_ms": native.decode_wall_ms, "decode_passes": Int(native.decode_passes),
@@ -365,8 +405,8 @@ final class WevisResident: @unchecked Sendable {
     }
 
     private func primitiveResult(_ name: String, request: [String: Any], data: Data, width: Int, height: Int,
-                                  imageSHA: String, select: String, suffix: [Int32], maxPixels: Int32,
-                                  sess: OpaquePointer, tok: TextBPETokenizer, snap: WevisReference.Loaded,
+                                  select: String, suffix: [Int32], maxPixels: Int32,
+                                  sess: OpaquePointer, tok: TextBPETokenizer, snap: WevisRelease,
                                   start: ContinuousClock.Instant, cancellation: OpaquePointer) throws -> [String: Any] {
         guard ["presence", "box_score", "box_likelihood", "matte", "training_capture"].contains(name) else { throw WevisError("invalid_request", "Unknown primitive") }
         let labels = try tok.encode(select).map(Int32.init)
@@ -408,7 +448,7 @@ final class WevisResident: @unchecked Sendable {
             let box = try wevisBox(raw, width:width, height:height)
             let norm = box.enumerated().map { Float($0.element / Double($0.offset%2 == 0 ? width : height)) }
             let include = try request["capture_features"].map { try wevisBool($0, name:"capture_features") } ?? false
-            let binding: [String:Any] = ["model":identity(sess,snap), "image":["sha256":imageSHA,"width":width,"height":height],
+            let binding: [String:Any] = ["model":identity(sess,snap), "image":["bytes":data.count,"width":width,"height":height],
                                        "pixel_budget":["min_pixels":minPixels,"max_pixels":maxPixels],
                                        "select":select, "source_box_px":box,
                                        "prefix_token_ids":prefixTokens, "suffix_token_ids":suffix, "label_token_ids":labels]
@@ -435,7 +475,7 @@ final class WevisResident: @unchecked Sendable {
             }
             guard ok else { throw WevisError(wevis_cancel_is_requested(cancellation) ? "cancelled" : "runtime", wevisErrorText(error)) }
             defer { wevis_free_training_capture_result(&p) }
-            guard p.digests_verified, Int(p.prefix.src_width) == width, Int(p.prefix.src_height) == height else {
+            guard Int(p.prefix.src_width) == width, Int(p.prefix.src_height) == height else {
                 throw WevisError("identity", "Training capture is not source bound")
             }
             info = vision(p.prefix)
@@ -446,7 +486,7 @@ final class WevisResident: @unchecked Sendable {
             result = ["capture":archive, "decoder_ms":p.decoder_ms, "source_box_px":box]
             forwardMS = p.vlm_forward_ms
         case "matte":
-            guard let raw = request["box"], snap.decoderURL != nil else { throw WevisError("invalid_request", "matte requires box and a decoder reference") }
+            guard let raw = request["box"] else { throw WevisError("invalid_request", "matte requires box") }
             let box = try wevisBox(raw, width: width, height: height)
             let normalized = box.enumerated().map { Float($0.element / Double($0.offset % 2 == 0 ? width : height)) }
             var p = wevis_matte_result()
@@ -521,9 +561,8 @@ final class WevisResident: @unchecked Sendable {
                       "choice_semantics": "normalized_only_over_supplied_candidates"]
             info = vision(p.prefix); forwardMS = p.forward_ms
         default:
-            guard let rawReference = request["box"], let raws = request["candidate_boxes"] as? [Any], !raws.isEmpty,
-                  snap.decoderURL != nil else {
-                throw WevisError("invalid_request", "box_score needs an explicit reference box, candidate_boxes and a decoder")
+            guard let rawReference = request["box"], let raws = request["candidate_boxes"] as? [Any], !raws.isEmpty else {
+                throw WevisError("invalid_request", "box_score needs an explicit reference box and candidate_boxes")
             }
             let box = try wevisBox(rawReference, width: width, height: height)
             let candidates = try raws.map { try wevisBox($0, width: width, height: height) }
@@ -557,7 +596,7 @@ final class WevisResident: @unchecked Sendable {
             info = vision(p.prefix); forwardMS = p.vlm_forward_ms
         }
         return ["schema": "wevisone-primitive/v1", "ok": true, "primitive": name,
-                "image": ["sha256": imageSHA, "width": width, "height": height], "select": select,
+                "image": ["bytes": data.count, "width": width, "height": height], "select": select,
                 "result": result, "model": identity(sess, snap), "vision": info,
                 "timing": ["forward_ms": forwardMS, "request_wall_ms": elapsed(start)]]
     }

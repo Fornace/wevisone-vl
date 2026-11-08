@@ -7,7 +7,7 @@ import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
-const [binary, reference, requestPath, baselinePath, out, planPath] = process.argv.slice(2);
+const [binary, release, requestPath, baselinePath, out, planPath] = process.argv.slice(2);
 if (!out) throw new Error('owner_image_check.mjs BINARY REFERENCE REQUEST BASELINE OUTPUT_DIRECTORY [PLAN]');
 process.umask(0o077);
 fs.mkdirSync(out, { mode: 0o700 });
@@ -17,11 +17,11 @@ const socket = path.join(scratch, 's');
 const logPath = path.join(out, 'service.log');
 const log = fs.openSync(logPath, 'wx', 0o600);
 const digest = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
-const binding = { driverSHA256: digest(new URL(import.meta.url)), binary, binarySHA256: digest(binary), reference,
-  referenceSHA256: digest(reference), requestPath, requestSHA256: digest(requestPath), baselinePath,
+const binding = { driverSHA256: digest(new URL(import.meta.url)), binary, binarySHA256: digest(binary), release,
+  requestPath, requestSHA256: digest(requestPath), baselinePath,
   baselineSHA256: digest(baselinePath), planPath, planSHA256: planPath ? digest(planPath) : null };
 fs.writeFileSync(path.join(out, 'binding.json'), JSON.stringify(binding, null, 2), { flag: 'wx' });
-const child = spawn(binary, ['--reference', reference, '--socket', socket, '--idle-seconds=300', '--external-gpu-lock'], { stdio: ['ignore', 'ignore', log] });
+const child = spawn(binary, ['--release', release, '--socket', socket, '--idle-seconds=300', '--external-gpu-lock'], { stdio: ['ignore', 'ignore', log] });
 let childExit;
 const exited = new Promise(resolve => child.once('exit', (code, signal) => { childExit = { code, signal }; resolve(childExit); }));
 function waitForLog(pattern, timeoutMS) {

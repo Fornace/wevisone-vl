@@ -10,7 +10,7 @@
 namespace wevis {
 
 struct ImagePrefixStats {
-    std::string image_sha256;
+    uint64_t image_id = 0; // image cache entry this call used, for decode_masks_for_cached_image
     int src_width = 0;
     int src_height = 0;
     int target_width = 0;
@@ -208,10 +208,7 @@ struct MatteOneForwardOutput {
 // a capture can be rejected when it does not belong to the weights it will train.
 struct TrainingCaptureOutput {
     ImagePrefixStats prefix;
-    std::string model_sha256;
-    std::string decoder_sha256;
     std::string preprocessing_identity;
-    bool digests_verified = false;
 
     int canvas = 0;
     std::vector<float> rgb_canvas;
@@ -256,18 +253,14 @@ public:
         const std::string & model_safetensors_path,
         const std::string & metallib_path,
         const std::string & decoder_safetensors_path,
-        bool verify_digests,
         std::string & error
     );
 
     bool is_loaded() const;
     std::string device_name() const;
-    std::string model_sha256() const;
-    std::string decoder_sha256() const;
-    bool digests_verified() const;
     double load_ms() const;
 
-    // Step 1: Greedy generation with image-digest ViT tap + prefix KV cache and single-pass <OBJ> capture.
+    // Step 1: Greedy generation with an exact-bytes image cache (ViT taps, prefix KV) and single-pass <OBJ> capture.
     // - system_and_vision_start_tokens: token IDs of "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n<|vision_start|>"
     // - vision_end_and_task_tokens: token IDs of "<|vision_end|><task_prompt><|im_end|>\n<|im_start|>assistant\n"
     bool generate(
@@ -383,7 +376,7 @@ public:
 
     // Run the loaded 9.5M FP32 WeVisMaskDecoder on cached image taps + captured t_seg from generate()
     bool decode_masks_for_cached_image(
-        const std::string & image_sha256,
+        uint64_t image_id,
         int min_pixels,
         int max_pixels,
         int src_width,

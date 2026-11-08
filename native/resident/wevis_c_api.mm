@@ -212,9 +212,8 @@ bool to_int32_count(size_t value, const char * name, int32_t & out, std::string 
 bool fill_prefix(const wevis::ImagePrefixStats & src, wevis_prefix_stats & dst,
                  std::string & error) {
     std::memset(&dst, 0, sizeof(dst));
-    if (src.image_sha256.size() != sizeof(dst.image_sha256) - 1) {
-        error = "image_sha256 from the runtime has length "
-            + std::to_string(src.image_sha256.size()) + ", expected 64";
+    if (src.image_id == 0) {
+        error = "runtime reported no image cache entry";
         return false;
     }
     if (src.src_width <= 0 || src.src_height <= 0) {
@@ -233,8 +232,7 @@ bool fill_prefix(const wevis::ImagePrefixStats & src, wevis_prefix_stats & dst,
             + " merged tokens is not a valid prefix shape";
         return false;
     }
-    std::memcpy(dst.image_sha256, src.image_sha256.data(), src.image_sha256.size());
-    dst.image_sha256[src.image_sha256.size()] = '\0';
+    dst.image_id = src.image_id;
     dst.src_width = src.src_width;
     dst.src_height = src.src_height;
     dst.target_width = src.target_width;
@@ -277,8 +275,6 @@ struct wevis_cancel_token {
 struct wevis_session {
     wevis::WeVisNativeRuntime runtime;
     std::string device_str;
-    std::string model_sha_str;
-    std::string decoder_sha_str;
     std::shared_ptr<std::atomic<bool>> cancel_flag;
 
     ~wevis_session() {
@@ -341,7 +337,6 @@ bool wevis_session_open(
     const char * model_safetensors_path,
     const char * metallib_path,
     const char * decoder_safetensors_path,
-    bool verify_digests,
     const wevis_cancel_token * cancel_token,
     wevis_session ** out_session,
     char * error_buf,
@@ -371,19 +366,17 @@ bool wevis_session_open(
     return guarded([&]() -> bool {
         std::unique_ptr<wevis_session> session(new wevis_session());
         std::string error;
-        // Bind before the load: the 4.88 GB model mapping and digest plus the decoder load and
-        // digest run inside this call, and this is the only handle another thread can reach
-        // while they do. The session holds the shared flag, so it stays alive for the whole
-        // load even if the caller destroys the token meanwhile.
+        // Bind before the load: the 4.88 GB model mapping plus the decoder load run inside this
+        // call, and this is the only handle another thread can reach while they do. The session
+        // holds the shared flag, so it stays alive for the whole load even if the caller destroys
+        // the token meanwhile.
         if (cancel_token != nullptr) session->bind_cancel_flag(cancel_token->flag);
         if (!session->runtime.load(model_safetensors_path, metallib_path,
-                                   decoder_safetensors_path, verify_digests, error)) {
+                                   decoder_safetensors_path, error)) {
             copy_error(error, error_buf, error_cap);
             return false;
         }
         session->device_str = session->runtime.device_name();
-        session->model_sha_str = session->runtime.model_sha256();
-        session->decoder_sha_str = session->runtime.decoder_sha256();
         *out_session = session.release();
         return true;
     }, error_buf, error_cap);
@@ -395,18 +388,6 @@ void wevis_session_close(wevis_session * session) {
 
 const char * wevis_session_device(const wevis_session * session) {
     return session ? session->device_str.c_str() : "";
-}
-
-const char * wevis_session_model_sha256(const wevis_session * session) {
-    return session ? session->model_sha_str.c_str() : "";
-}
-
-const char * wevis_session_decoder_sha256(const wevis_session * session) {
-    return session ? session->decoder_sha_str.c_str() : "";
-}
-
-bool wevis_session_digests_verified(const wevis_session * session) {
-    return session ? session->runtime.digests_verified() : false;
 }
 
 double wevis_session_load_ms(const wevis_session * session) {
@@ -555,7 +536,7 @@ void wevis_free_generate_result(wevis_generate_result * result) {
 
 bool wevis_session_decode_masks(
     wevis_session * session,
-    const char * image_sha256,
+    uint64_t image_id,
     int32_t min_pixels,
     int32_t max_pixels,
     int32_t src_width,
@@ -581,8 +562,8 @@ bool wevis_session_decode_masks(
             return false;
         }
         std::string error;
-        if (image_sha256 == nullptr || image_sha256[0] == '\0') {
-            copy_error("image_sha256 is null or empty", error_buf, error_cap);
+        if (image_id == 0) {
+            copy_error("image_id names no cached image", error_buf, error_cap);
             return false;
         }
         if (!validate_pixel_budget(min_pixels, max_pixels, error)) {
@@ -623,7 +604,7 @@ bool wevis_session_decode_masks(
         wevis::DecoderOutput decoder_out;
         std::vector<std::vector<uint8_t>> alphas;
         if (!session->runtime.decode_masks_for_cached_image(
-                image_sha256, min_pixels, max_pixels, src_width, src_height, t_seg, boxes01,
+                image_id, min_pixels, max_pixels, src_width, src_height, t_seg, boxes01,
                 num_queries, decoder_out, alphas, error)) {
             copy_error(error, error_buf, error_cap);
             return false;
@@ -1127,10 +1108,6 @@ bool wevis_session_capture_training(
                        + std::to_string(alpha_count), error_buf, error_cap);
             return false;
         }
-        if (!out.digests_verified) {
-            copy_error("training capture requires verified model and decoder digests", error_buf, error_cap);
-            return false;
-        }
         if (out.tap_h * 16 != out.prefix.target_height || out.tap_w * 16 != out.prefix.target_width) {
             copy_error("capture tap axes differ from prepared image geometry", error_buf, error_cap);
             return false;
@@ -1171,17 +1148,6 @@ bool wevis_session_capture_training(
             copy_error("patch words hold " + std::to_string(out.patch_words.size())
                        + " BF16 words, expected " + std::to_string(patch_word_count), error_buf,
                        error_cap);
-            return false;
-        }
-        const auto isDigest = [](const std::string &s) {
-            return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) {
-                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-            });
-        };
-        if (!isDigest(out.model_sha256) || !isDigest(out.decoder_sha256)) {
-            copy_error("capture identity digests are " + std::to_string(out.model_sha256.size())
-                       + " and " + std::to_string(out.decoder_sha256.size())
-                       + " hex characters, expected 64 each", error_buf, error_cap);
             return false;
         }
         if (out.preprocessing_identity.empty()
@@ -1232,14 +1198,9 @@ bool wevis_session_capture_training(
         copyPlane(mask_buffer.data(), out.mask_logits.data(), mask_buffer.bytes());
         copyPlane(alpha_buffer.data(), out.alpha_u8.data(), alpha_buffer.bytes());
 
-        std::memcpy(result.model_sha256, out.model_sha256.data(), out.model_sha256.size());
-        result.model_sha256[out.model_sha256.size()] = '\0';
-        std::memcpy(result.decoder_sha256, out.decoder_sha256.data(), out.decoder_sha256.size());
-        result.decoder_sha256[out.decoder_sha256.size()] = '\0';
         std::memcpy(result.preprocessing_identity, out.preprocessing_identity.data(),
                     out.preprocessing_identity.size());
         result.preprocessing_identity[out.preprocessing_identity.size()] = '\0';
-        result.digests_verified = out.digests_verified;
         result.canvas = out.canvas;
         result.rgb_canvas_count = static_cast<int32_t>(rgb_count);
         result.rgb_canvas = rgb_buffer.release();
