@@ -171,6 +171,15 @@ socket, and all 32 cohort requests emitted the same ids as the previous publishe
 transport no longer rescans the request for its newline (quadratic) and decodes base64 from UTF-8
 bytes (53 ms to 1.2 ms on 2.6 MB).
 
+Per-request GPU admission (fcac0d4, release `20261108c`, receipts
+`~/works/artifacts/wevisone-vl/wevis-switch-20261108/lease-fix/`, powermode 2, 8 November). Inside
+one `lockf` session the skill client found no producer, started it detached and was served `lent`
+(load 1,867 ms; a repeated image 131 ms request wall). After that session ended and another lane
+held the lock, unlocked clients were served `shared` with no wait, in 100 to 197 ms. With a partial
+request left connected, two further requests completed; two concurrent requests ran one after the
+other; SIGTERM joined a still-connected partial request in 0.17 s. Boxes and token ids for "the red
+apple" on the FD361949 source matched the previous release.
+
 Exactness: the wide GEMM is byte-identical to the previous prefill GEMM on all thirteen
 prefill shapes; every GEMV row grouping is byte-identical to a one-row pass; a measurement
 build with drafting disabled emitted the same ids as drafting on all 17 retained requests. The MPP attention kernels are not
