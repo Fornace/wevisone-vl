@@ -208,14 +208,16 @@ final class WevisService: @unchecked Sendable {
         var uid: uid_t = 0, gid: gid_t = 0
         guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else { return }
         do {
-            var bytes = Data(), chunk = [UInt8](repeating: 0, count: 65536)
+            var bytes = Data(), chunk = [UInt8](repeating: 0, count: 1 << 20)
             while bytes.last != 0x0A {
                 let n = Darwin.read(fd, &chunk, chunk.count)
                 if n < 0, errno == EINTR { continue }
                 guard n > 0 else { throw WevisError("transport", "Incomplete request") }
                 bytes.append(contentsOf: chunk.prefix(n))
                 guard bytes.count <= 64 * 1024 * 1024 else { throw WevisError("invalid_request", "Request exceeds 64 MiB transport limit") }
-                if bytes.contains(0x0A) { break }
+                // Only the bytes just read can hold the first newline; rescanning the whole
+                // accumulated request each read was quadratic in the request size.
+                if chunk.withUnsafeBufferPointer({ memchr($0.baseAddress!, 0x0A, n) != nil }) { break }
             }
             guard let newline = bytes.firstIndex(of: 0x0A), newline == bytes.index(before: bytes.endIndex),
                   let envelope = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
