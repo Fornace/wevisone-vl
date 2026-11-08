@@ -1801,6 +1801,19 @@ struct wevis::WeVisNativeRuntime::Impl {
         const int variant = rows <= 1 ? 0 : rows <= 2 ? 1 : 2;
         const uint32_t rowGroups = (rows + kRowsPerGroup[variant] - 1) / kRowsPerGroup[variant];
         uint32_t perGroup = kColumnsPerGroup[variant];
+        const char *name = kNames[mode][variant];
+        // One-row passes: at most 2048 or 4096 columns get narrower column groups, so the
+        // projection spreads over at least 1024 threadgroups instead of 256 or 512.
+        static const char *const kNarrow[4][2] = {
+            {"wevis_gemv_store_r1c2", "wevis_gemv_store_r1c4"},
+            {"wevis_gemv_residual_r1c2", "wevis_gemv_residual_r1c4"},
+            {"wevis_gemv_gateup_r1c2", "wevis_gemv_gateup_r1c4"},
+            {"wevis_gemv_f32_r1c2", "wevis_gemv_f32_r1c4"}};
+        if (variant == 0 && columns <= 4096) {
+            const int narrow = columns <= 2048 ? 0 : 1;
+            name = kNarrow[mode][narrow];
+            perGroup = narrow == 0 ? 2 : 4;
+        }
         if (mode == 2) perGroup = perGroup > 1 ? perGroup / 2 : 1;
         const uint32_t segmentColumns[3] = {split1 != 0 ? split1 : columns,
                                             split2 != 0 ? split2 - split1 : 0,
@@ -1823,7 +1836,7 @@ struct wevis::WeVisNativeRuntime::Impl {
         [phase.encoder setBuffer:(out1 != nil ? out1 : out0) offset:0 atIndex:5];
         [phase.encoder setBuffer:(out2 != nil ? out2 : out0) offset:0 atIndex:6];
         bindConstant(phase.encoder, &parameters, sizeof(parameters), 7);
-        launch(phase, kNames[mode][variant],
+        launch(phase, name,
                MTLSizeMake(rowGroups * ((columns + perGroup - 1) / perGroup), 1, 1), MTLSizeMake(128, 1, 1));
     }
 

@@ -379,14 +379,17 @@ void NAME(device const bfloat *activation [[buffer(0)]], device const bfloat *we
     wevis_gemv_rows<R, C, MODE>(activation, weight0, weight1, weight2, output0, output1, output2, p, \
                                 reduction, group, tid, sg, lane); \
 }
-#define WEVIS_GEMV_MODES(R, C) \
-    WEVIS_GEMV(wevis_gemv_store_r##R, R, C, 0) \
-    WEVIS_GEMV(wevis_gemv_residual_r##R, R, C, 1) \
-    WEVIS_GEMV(wevis_gemv_gateup_r##R, R, ((C) > 1 ? (C) / 2 : 1), 2) \
-    WEVIS_GEMV(wevis_gemv_f32_r##R, R, C, 3)
-WEVIS_GEMV_MODES(1, 8)
-WEVIS_GEMV_MODES(2, 4)
-WEVIS_GEMV_MODES(4, 2)
+#define WEVIS_GEMV_MODES(SUFFIX, R, C) \
+    WEVIS_GEMV(wevis_gemv_store_##SUFFIX, R, C, 0) \
+    WEVIS_GEMV(wevis_gemv_residual_##SUFFIX, R, C, 1) \
+    WEVIS_GEMV(wevis_gemv_gateup_##SUFFIX, R, ((C) > 1 ? (C) / 2 : 1), 2) \
+    WEVIS_GEMV(wevis_gemv_f32_##SUFFIX, R, C, 3)
+// Column grouping changes only which threadgroup computes a column, never its arithmetic.
+WEVIS_GEMV_MODES(r1, 1, 8)
+WEVIS_GEMV_MODES(r1c4, 1, 4)
+WEVIS_GEMV_MODES(r1c2, 1, 2)
+WEVIS_GEMV_MODES(r2, 2, 4)
+WEVIS_GEMV_MODES(r4, 4, 2)
 
 // =================================================================================================
 // Decode q/k RMSNorm + interleaved M-RoPE + KV store for R rows, one SIMD group per (row, head).
