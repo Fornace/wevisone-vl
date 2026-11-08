@@ -68,39 +68,6 @@ kernel void wevis_embedding_lookup_bf16(
     output[row * p.columns + col] = table[size_t(tok) * p.columns + col];
 }
 
-// Fast coalesced BF16 GEMV for single-row decode projections (rows == 1, inner <= 6144):
-// 4 SIMD groups (128 threads) per threadgroup, 1 output column per SIMD group.
-kernel void wevis_bf16_gemv(
-    device const bfloat *activation [[buffer(0)]],
-    device const bfloat *weight [[buffer(1)]],
-    device bfloat *output [[buffer(2)]],
-    constant LinearParameters &p [[buffer(3)]],
-    uint groupPosition [[threadgroup_position_in_grid]],
-    uint threadIndex [[thread_index_in_threadgroup]],
-    uint simdgroupIndex [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
-{
-    threadgroup float sharedAct[6144];
-    uint K = p.inner;
-    for (uint i = threadIndex; i < K; i += 128u) {
-        sharedAct[i] = float(activation[i]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint col = groupPosition * 4u + simdgroupIndex;
-    if (col >= p.columns) return;
-
-    device const bfloat *wRow = weight + size_t(col) * K;
-    float sum = 0.0f;
-    for (uint k = lane; k < K; k += 32u) {
-        sum += sharedAct[k] * float(wRow[k]);
-    }
-    float total = simd_sum(sum);
-    if (lane == 0u) {
-        output[col] = bfloat(total);
-    }
-}
-
 // Full-vocabulary log-softmax partition of every FP32 logits row, in one reduction per row:
 // logits [p.rows, p.columns] FP32 -> partition [p.rows] FP32, the layout the lm head writes. partition[row] is logsumexp over the WHOLE row, so
 // logits[row, t] - partition[row] is that token's raw log probability with no subset, threshold or

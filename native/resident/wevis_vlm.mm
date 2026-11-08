@@ -203,17 +203,6 @@ struct TextVisionParameters {
     uint32_t reserved;
 };
 
-struct CausalAttentionParameters {
-    uint32_t queryCount;
-    uint32_t keyCount;
-    uint32_t queryHeads;
-    uint32_t keyValueHeads;
-    uint32_t headDimension;
-    uint32_t queryPositionOffset;
-    float scoreScale;
-    uint32_t causal;
-};
-
 struct TextMropeParameters {
     uint32_t sequence;
     uint32_t heads;
@@ -994,30 +983,6 @@ struct SeenTokens {
     }
 };
 
-// Greedy argmax over the raw logits with the exempt repetition penalty applied in place.
-// Ties keep the lowest id, which is torch.argmax's rule.
-int32_t sampleGreedy(float *logits, int vocabulary, const SeenTokens &seen, float penalty,
-                     bool exemptCoordinates) {
-    for (int index = 0; index < vocabulary; ++index) {
-        if (!std::isfinite(logits[index])) fail("nonfinite raw generation logit at " + std::to_string(index));
-    }
-    for (int32_t token : seen.order) {
-        if (exemptCoordinates && token >= kCoordBaseToken && token <= kLastSpecialToken) continue;
-        const float value = logits[token];
-        logits[token] = value < 0.0f ? value * penalty : value / penalty;
-        if (!std::isfinite(logits[token])) fail("nonfinite penalized generation logit at " + std::to_string(token));
-    }
-    int32_t best = 0;
-    float bestValue = logits[0];
-    for (int index = 1; index < vocabulary; ++index) {
-        if (logits[index] > bestValue) {
-            bestValue = logits[index];
-            best = index;
-        }
-    }
-    return best;
-}
-
 void softmaxRow(const float *logits, int vocabulary, std::vector<double> &probabilities) {
     double maximum = -INFINITY;
     for (int index = 0; index < vocabulary; ++index) {
@@ -1533,27 +1498,17 @@ struct wevis::WeVisNativeRuntime::Impl {
         [encoder setBytes:bytes length:length atIndex:index];
     }
 
-    // rows > 1: imagineer_bf16_linear (32x256 threadgroup tiles).
-    // rows == 1: wevis_bf16_gemv (four SIMD groups, one column each, inner <= 6144).
+    // Every prefill projection, one row or many: 64x128 MPP GEMM (wevis_bf16_linear_wide).
     void linear(Phase &phase, const std::string &weight, id<MTLBuffer> input, id<MTLBuffer> output,
                 uint32_t rows, uint32_t columns, uint32_t inner) const {
+        if (inner % 32 != 0) fail("prefill GEMM needs inner % 32 == 0");
         LinearParameters parameters{rows, columns, inner, 0};
         [phase.encoder setBuffer:input offset:0 atIndex:0];
         bindTensor(phase.encoder, weight, 1, static_cast<uint64_t>(columns) * inner * 2);
         [phase.encoder setBuffer:output offset:0 atIndex:2];
         bindConstant(phase.encoder, &parameters, sizeof(parameters), 3);
-        if (rows == 1 && inner <= 6144) {
-            launch(phase, "wevis_bf16_gemv", MTLSizeMake((columns + 3) / 4, 1, 1),
-                   MTLSizeMake(128, 1, 1));
-            return;
-        }
-        if (inner % 32 == 0) {
-            launch(phase, "wevis_bf16_linear_wide",
-                   MTLSizeMake((columns + 127) / 128, (rows + 63) / 64, 1), MTLSizeMake(128, 1, 1));
-            return;
-        }
-        launch(phase, "imagineer_bf16_linear",
-               MTLSizeMake((columns + 31) / 32, (rows + 255) / 256, 1), MTLSizeMake(256, 1, 1));
+        launch(phase, "wevis_bf16_linear_wide",
+               MTLSizeMake((columns + 127) / 128, (rows + 63) / 64, 1), MTLSizeMake(128, 1, 1));
     }
 
     void linearWithBias(Phase &phase, const std::string &weight, const std::string &bias,
@@ -1691,28 +1646,8 @@ struct wevis::WeVisNativeRuntime::Impl {
                       MTLSizeMake(32, 8, 1));
     }
 
-    void causalAttention(Phase &phase, id<MTLBuffer> query, id<MTLBuffer> keyCache,
-                         id<MTLBuffer> valueCache, id<MTLBuffer> output, uint32_t queryRows,
-                         uint32_t keyCount, uint32_t queryOffset) const {
-        CausalAttentionParameters parameters{queryRows,
-                                             keyCount,
-                                             static_cast<uint32_t>(kLanguageHeads),
-                                             static_cast<uint32_t>(kKeyValueHeads),
-                                             static_cast<uint32_t>(kLanguageHeadDimension),
-                                             queryOffset,
-                                             kLanguageScoreScale,
-                                             1};
-        [phase.encoder setBuffer:query offset:0 atIndex:0];
-        [phase.encoder setBuffer:keyCache offset:0 atIndex:1];
-        [phase.encoder setBuffer:valueCache offset:0 atIndex:2];
-        [phase.encoder setBuffer:output offset:0 atIndex:3];
-        bindConstant(phase.encoder, &parameters, sizeof(parameters), 4);
-        launch(phase, "imagineer_causal_gqa_attention_bf16",
-               MTLSizeMake(queryRows, kLanguageHeads, 1), MTLSizeMake(32, 1, 1));
-    }
-
-    // Prefill rows (prefix and prompt suffix): MPP flash attention over the same query and cache
-    // layouts and the same causal rule as causalAttention. Decode passes keep causalAttention,
+    // Prefill rows (prefix and prompt suffix): MPP flash attention, query row i at sequence
+    // position queryOffset + i sees keys [0, queryOffset + i]. Decode passes use decodeAttention,
     // whose per-row arithmetic does not depend on how many rows a pass holds.
     void prefillAttention(Phase &phase, id<MTLBuffer> query, id<MTLBuffer> keyCache,
                           id<MTLBuffer> valueCache, id<MTLBuffer> output, uint32_t queryRows,
@@ -2368,26 +2303,7 @@ struct wevis::WeVisNativeRuntime::Impl {
         }
     }
 
-    // Copies the prefix rows out of the session cache into the entry's own buffers, and back.
-    void storePrefixIntoEntry(const WeVisImageCacheEntry &entry) const {
-        const NSUInteger bytes =
-            static_cast<NSUInteger>(entry.prefixTokens) * kKeyValueWidth * 2;
-        BlitPhase phase = beginBlit();
-        for (NSUInteger layer = 0; layer < (NSUInteger)kLanguageLayers; ++layer) {
-            [phase.encoder copyFromBuffer:sessionKeys[layer]
-                             sourceOffset:0
-                                 toBuffer:entry.keys[layer]
-                        destinationOffset:0
-                                     size:bytes];
-            [phase.encoder copyFromBuffer:sessionValues[layer]
-                             sourceOffset:0
-                                 toBuffer:entry.values[layer]
-                        destinationOffset:0
-                                     size:bytes];
-        }
-        finishBlit(phase);
-    }
-
+    // Copies an entry's prefix rows back into the session cache.
     void loadPrefixFromEntry(const WeVisImageCacheEntry &entry) const {
         const std::string identity = entry.key + "#" + entry.prefixIdentity;
         if (sessionPrefix == identity) return;
@@ -2849,7 +2765,7 @@ struct wevis::WeVisNativeRuntime::Impl {
     // Exact greedy selection over a full logits row without copying it. The GPU returns, per
     // row, the best raw logit among ids outside `union` (every id seen or drafted in this request)
     // and the raw logits of the union ids; the host applies the released repetition penalty to
-    // the seen ids and finishes the comparison. Ties keep the lowest id, sampleGreedy's rule.
+    // the seen ids and finishes the comparison. Ties keep the lowest id, torch.argmax's rule.
     struct GreedySelector {
         const Impl &impl;
         const SeenTokens &seen;
@@ -3157,7 +3073,6 @@ bool wevis::WeVisNativeRuntime::generate(
             // Every row's logits equal a one-row pass at that position (see wevis_gemv_rows), and
             // each row is selected with exactly the tokens seen before it, so the emitted ids are
             // the ids sequential greedy decoding emits; a rejected draft only costs its rows.
-            const bool drafting = getenv("WEVIS_NO_DRAFT") == nullptr;
             const Clock::time_point decodeStart = Clock::now();
             const uint32_t suffixRows = static_cast<uint32_t>(suffixTokens.size());
             uint32_t nextRow = static_cast<uint32_t>(entry.prefixTokens) + suffixRows;
@@ -3184,7 +3099,7 @@ bool wevis::WeVisNativeRuntime::generate(
             while (!stop) {
                 impl_->throwIfCancelled("before decode step");
                 inputs.assign(1, token);
-                if (drafting) {
+                {
                     const std::vector<int32_t> draft =
                         Impl::proposeDraft(out.generated_token_ids, opts.draft_tokens);
                     const size_t room = std::min<size_t>(kMaxDecodeRows - 1,

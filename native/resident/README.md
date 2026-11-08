@@ -23,9 +23,9 @@ checks exact tensor-byte readback. No inference is performed by the exporter.
 
 ## Execution
 
-- Prefill projections (vision tower, mergers, prefix, prompt suffix, primitives) use a
-  64x128 MPP GEMM over device tensors (`wevis_bf16_linear_wide`); its output is byte-identical
-  to `imagineer_bf16_linear` on every WeVis prefill shape.
+- Prefill projections (vision tower, mergers, prefix, prompt suffix, primitives), one row or
+  many, use a 64x128 MPP GEMM over device tensors (`wevis_bf16_linear_wide`); its output was
+  byte-identical to the previous `imagineer_bf16_linear` on every WeVis prefill shape.
 - Vision attention (head 64) and causal language prefill attention (head 128, 16 over 8 KV
   heads) are staged flash attention on 16x32x32 TensorOps with FP32 online softmax; the
   probabilities enter P*V as a BF16 high part plus a BF16 residual.
@@ -36,7 +36,8 @@ checks exact tensor-byte readback. No inference is performed by the exporter.
   penalty to the request's seen ids. A pass keeps the draft prefix the model selects itself, so
   the emitted ids are those of sequential greedy decoding. Drafts are the caller's expected
   answer head (`<ref>{select}</ref><box>` for a selector task) and the closing structure of a
-  complete box or point. `WEVIS_NO_DRAFT=1` disables drafting for comparison.
+  complete box or point. There is no non-drafting or host-sampling decode path in the tree;
+  comparisons use a separately built earlier commit.
 - Decode and candidate-lattice attention split keys into 64-key chunks and merge them in order.
 - Vision and prefix command buffers are committed back to back and joined once; the mask canvas
   is built on a CPU thread meanwhile. A repeated image reuses the prefix rows the session holds.
@@ -138,8 +139,8 @@ request. Request transport no longer rescans the request for its newline (quadra
 decodes base64 from UTF-8 bytes (53 ms to 1.2 ms on 2.6 MB).
 
 Exactness: the wide GEMM is byte-identical to the previous prefill GEMM on all thirteen
-prefill shapes; every GEMV row grouping is byte-identical to a one-row pass; drafting on and
-off emitted identical ids on all 17 retained requests. The MPP attention kernels are not
+prefill shapes; every GEMV row grouping is byte-identical to a one-row pass; a measurement
+build with drafting disabled emitted the same ids as drafting on all 17 retained requests. The MPP attention kernels are not
 bit-identical to the previous FP32-probability kernels (vision max abs difference 0.0005,
 language prefill 0.004 on random BF16 inputs).
 
@@ -178,6 +179,14 @@ The published reference is `~/Models/wevisone-vl-2b-resident-current` ->
 one-shot `wevisone-ground` are unchanged. One producer process serves every consumer of a user:
 whoever starts it passes the same socket path and the SHA-256 of `reference.json`
 (`MANIFEST.json` `entry.reference_sha256`) to both clients; neither client starts a second one.
+
+After both consumers run on the resident producer, the per-request one-shot path is deleted
+with its artifacts: `native/wevisone_ground.cpp`, `native/CMakeLists.txt`,
+`native/package_runtime_closure.sh` and their README here, Eugeny's process transport in
+`WevisGround.swift`, Imagineer's `wevisone-ground` invocation and `native.json` validation, and
+the GGUF selection pack (`~/Models/wevisone-vl-2b-selection`, its remote pack and the
+`wevisone-vl-2b-current` link). Parity references then come from a separately built earlier
+commit or binary, never from slow code kept in the tree.
 
 Start (0700 socket directory, one owner):
 
