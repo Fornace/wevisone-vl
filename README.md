@@ -7,7 +7,8 @@ Accelerated Apple Silicon (Metal MPS & Accelerate AMX) inference runtime and mul
 | Role | Location |
 | --- | --- |
 | Repository | `/Users/ffrappo/works/repos/wevisone-vl` (`matchbox::github/Fornace/wevisone-vl`) |
-| Canonical Weights | `/Users/ffrappo/Models/wevisone-vl-2b-current` -> `/Users/ffrappo/Models/wevisone-vl-2b` (`4.88 GB` BF16 + `36.4 MB` `mask_decoder.pt`) |
+| Released model (Python) | `/Users/ffrappo/Models/wevisone-vl-2b` (`4.88 GB` BF16 + `36.4 MB` `mask_decoder.pt`) |
+| Resident release | `/Users/ffrappo/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261108b` (R2 `fornace-models/wevisone-vl-2b-resident-20261108b/`) |
 | Upstream Reference | `/Users/ffrappo/works/reference/WeVisOne-VL` |
 
 ### Modules
@@ -48,13 +49,13 @@ python3 -m wevisone_vl.fast_mask_decoder
 python3 benchmarks/bench_capabilities.py
 ```
 
-## Native text grounding producer (`native/`)
+## Native resident producer (`native/resident`)
 
-`wevisone-ground` answers one question in native code: image plus free text in, referring box in source-image pixels out. It runs the released WeVisOne-VL-2B weights (text tower, vision tower, deepstack mergers) converted losslessly to GGUF BF16, through the installed llama.cpp runtime (`libllama` plus `libmtmd`, pinned `0.7.0` build 11669 commit `620d2225c`). No Python inference, no stock Qwen substitute, no new kernels.
+`wevisone-resident` runs WeVisOne-VL-2B on Metal 4 (Swift and Objective-C++, Imagineer's BF16 kernels) with the released mask decoder in FP32 on Accelerate. One process per user serves referring, detection, points, counting, OCR and OCR grounding, visual prompts, presence, box likelihood and scores, and alpha mattes over `~/Library/Application Support/WeVis/resident.sock`. Imagineer and Eugeny both use it.
 
 ```bash
-wevisone-ground --image SRC --select "the front paper label on the bottle" \
-    --model-ref ~/Models/wevisone-vl-2b-current
+~/works/repos/mac-models/install.sh wevisone-vl-2b      # release from R2, BLAKE3 checked once
+skills/wevis/scripts/wevis.py photo.png --select "the red apple"
 ```
 
-Stdout is one JSON object with `xyxy_px` in source pixels, source dimensions, model identity, digests, runtime identity, sampling record and timings; stderr carries logs; failures exit nonzero with a JSON error object. Weights resolve through `native.json` in the model reference, so the consumer passes a model reference and never a machine path. See `native/README.md` for the pinned WeVis semantics, conversion steps and verification results.
+The release, socket protocol, service lifetime, GPU lock rule and measurements are in `native/resident/README.md`; the agent skill is `skills/wevis/SKILL.md`.

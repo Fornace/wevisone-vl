@@ -76,7 +76,7 @@ def default_checkpoint_path() -> Path:
     override = os.environ.get("WEVISONE_MASK_DECODER")
     if override:
         return Path(override).expanduser()
-    return Path("~/Models/wevisone-vl-2b-current/mask_decoder.pt").expanduser()
+    return Path("~/Models/wevisone-vl-2b/mask_decoder.pt").expanduser()
 
 
 def resolve_refine_mode(refine_mode: Optional[str]) -> str:

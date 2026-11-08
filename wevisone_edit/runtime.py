@@ -71,7 +71,7 @@ except ImportError:  # fast_vlm ships separately from this integration layer.
     _fast_vlm = None
     FAST_VLM_AVAILABLE = False
 
-CANONICAL_MODEL_PATH = "/Users/ffrappo/Models/wevisone-vl-2b-current"
+CANONICAL_MODEL_PATH = "/Users/ffrappo/Models/wevisone-vl-2b"
 CACHE_DIR = Path(__file__).resolve().parent.parent / "wevisone-cache"
 DEFAULT_PREFIX_CACHE_ENTRIES = 8
 
