@@ -211,5 +211,5 @@ Not measured: matte quality and the 4B model.
 - Both require the matched `id`, `model.release`, the echoed select, image size and dimensions,
   and the reply schema.
 
-The one-shot llama.cpp producer (`native/wevisone_ground.cpp`), the GGUF selection pack and its
-R2 objects are deleted. Parity references come from a separately built earlier commit or binary.
+The one-shot llama.cpp producer (`native/wevisone_ground.cpp`, deleted in git history after
+81152a8), the GGUF selection pack and its R2 objects are deleted. Parity references come from a separately built earlier commit or binary.
