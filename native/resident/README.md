@@ -3,7 +3,7 @@
 Producer: `wevisone-vl/native/resident`. One producer process per user holds the 2B weights, an
 image cache (vision taps, mask canvas and prefix KV per image) and the mask decoder, and serves
 every consumer over one Unix-domain socket. The installed release is
-`~/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261108b`. Imagineer's text
+`~/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261108c`. Imagineer's text
 selection, Eugeny's `/v1/eugeny/ground` route and its SystemOne `wevis` backend all use it. The
 shared agent skill is [`skills/wevis`](../../skills/wevis/SKILL.md).
 

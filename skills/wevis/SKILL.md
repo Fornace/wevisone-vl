@@ -15,7 +15,7 @@ JSON on `~/Library/Application Support/WeVis/resident.sock`. Imagineer's text se
 Eugeny's `/v1/eugeny/ground` and SystemOne `wevis` backend use this same process.
 
 Source: `github.com/Fornace/wevisone-vl` (`native/resident`). Release:
-`~/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261108b`.
+`~/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261108c`.
 
 ## Install
 
@@ -23,7 +23,7 @@ Source: `github.com/Fornace/wevisone-vl` (`native/resident`). Release:
 ~/works/repos/mac-models/install.sh wevisone-vl-2b
 ```
 
-It downloads the 7 release files (4,934,592,030 bytes) from R2 `fornace-models/wevisone-vl-2b-resident-20261108b/`,
+It downloads the 7 release files (4,934,611,390 bytes) from R2 `fornace-models/wevisone-vl-2b-resident-20261108c/`,
 checks each file's BLAKE3 against `MANIFEST.json` once after the transfer, links
 `~/Models/wevisone-vl-2b-current`, and stops a running producer of an older release. Nothing
 hashes at runtime: the producer admits the release by the byte sizes in `MANIFEST.json`.

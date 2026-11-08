@@ -8,7 +8,7 @@ Accelerated Apple Silicon (Metal MPS & Accelerate AMX) inference runtime and mul
 | --- | --- |
 | Repository | `/Users/ffrappo/works/repos/wevisone-vl` (`matchbox::github/Fornace/wevisone-vl`) |
 | Released model (Python) | `/Users/ffrappo/Models/wevisone-vl-2b` (`4.88 GB` BF16 + `36.4 MB` `mask_decoder.pt`) |
-| Resident release | `/Users/ffrappo/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261108b` (R2 `fornace-models/wevisone-vl-2b-resident-20261108b/`) |
+| Resident release | `/Users/ffrappo/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261108c` (R2 `fornace-models/wevisone-vl-2b-resident-20261108c/`) |
 | Upstream Reference | `/Users/ffrappo/works/reference/WeVisOne-VL` |
 
 ### Modules
