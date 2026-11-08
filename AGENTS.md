@@ -7,7 +7,10 @@ Accelerated Apple Silicon runtime and multi-capability perception/alignment engi
 | Role | Path / Location |
 | --- | --- |
 | Code Repository | `/Users/ffrappo/works/repos/wevisone-vl` (`matchbox::github/Fornace/wevisone-vl`) |
-| Canonical Model Weights | `/Users/ffrappo/Models/wevisone-vl-2b-current` -> `/Users/ffrappo/Models/wevisone-vl-2b` |
+| Released model (safetensors, tokenizer, decoder .pt) | `/Users/ffrappo/Models/wevisone-vl-2b` |
+| One-shot producer reference (installed consumers) | `/Users/ffrappo/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-selection` (llama.cpp GGUFs, `native.json`) |
+| Resident producer reference | `/Users/ffrappo/Models/wevisone-vl-2b-resident-current` -> `wevisone-vl-2b-resident-20261108` (`MANIFEST.json`, `reference.json`) |
+| Resident receipts | `/Users/ffrappo/works/artifacts/wevisone-vl/consolidation-20261108/` |
 | Upstream Reference (Read-Only) | `/Users/ffrappo/works/reference/WeVisOne-VL` |
 | Editing Benchmark Artifacts | `/Users/ffrappo/works/artifacts/imagineer/edit-search-design` |
 
