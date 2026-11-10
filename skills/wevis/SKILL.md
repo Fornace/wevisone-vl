@@ -20,7 +20,7 @@ Source: `github.com/Fornace/wevisone-vl` (`native/resident`). Release:
 ## Install
 
 ```
-~/works/repos/mac-models/install.sh wevisone-vl-2b
+~/works/repos/fornace-models/install.sh wevisone-vl-2b
 ```
 
 It downloads the 7 release files (4,934,611,390 bytes) from R2 `fornace-models/wevisone-vl-2b-resident-20261108c/`,

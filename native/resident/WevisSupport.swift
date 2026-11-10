@@ -37,7 +37,7 @@ struct WevisGeneration: Decodable {
 }
 
 // Release identity is the MANIFEST.json written once at publish (BLAKE3 per file, recorded by
-// the publisher; mac-models and Settings verify it once after a download). At runtime nothing is
+// the publisher; fornace-models and Settings verify it once after a download). At runtime nothing is
 // hashed: every listed file must exist as a regular file at its recorded byte size, executables
 // must be executable, and the roles below must name listed files.
 struct WevisRelease {

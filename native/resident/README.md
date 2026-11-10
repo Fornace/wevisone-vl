@@ -54,13 +54,13 @@ its `bytes`, `blake3` and public R2 `url`. The producer admits a release when th
 equals the directory name and every listed file has its listed size; the executable must be
 executable. It computes no digest at start or per request. The BLAKE3 values are written once by
 `publish.sh` and checked once by the installer after a download. The same manifest is the
-mac-models `sources.json` and Imagineer's distribution manifest. An idle or memory-pressure
+fornace-models `sources.json` and Imagineer's distribution manifest. An idle or memory-pressure
 unload clears weights and caches; the next load admits the release again.
 
 `publish.sh SOURCE_RELEASE BUILD_DIR STORE_DIR IMAGINEER_COMMIT R2_PREFIX` hard-links the model
 files of an existing release, copies the binary and metallib built from committed HEAD and writes
 `MANIFEST.json`. The store goes to R2 bucket `fornace-models` under its own name;
-`~/works/repos/mac-models/install.sh wevisone-vl-2b` installs it.
+`~/works/repos/fornace-models/install.sh wevisone-vl-2b` installs it.
 
 Loading includes the first-touch work: after the session opens, one synthetic 1024 x 1024
 referring request runs and its image is dropped, so the first real request no longer pays the
@@ -92,7 +92,7 @@ records its pid there. A second producer for the same socket exits 0 with
 that finds no listener starts the producer detached (new session, stdio to `/dev/null`, log
 `resident.log` beside the socket) and retries `connect` for up to 30 s. Same-UID clients are
 read and admitted concurrently, and their requests execute one at a time. The producer exits after `--idle-seconds` without a request
-(default 900) and unloads on memory pressure. Clients never signal the producer; the mac-models
+(default 900) and unloads on memory pressure. Clients never signal the producer; the fornace-models
 installer stops a producer of the previous release after linking a new one.
 
 The request limit is 64 MiB including the NDJSON envelope. Ordinary requests keep the write

@@ -5,7 +5,7 @@
 # weights/model.safetensors, tokenizer.json, mask_decoder.safetensors, generation.json, LICENSE,
 # MANIFEST.json}. Model files are hard links of SOURCE_RELEASE (no second copy); the binary and
 # metallib are copied from BUILD_DIR, which must be built from this repository's committed HEAD.
-# BLAKE3 is computed here, once, and recorded in MANIFEST.json, which is also the mac-models
+# BLAKE3 is computed here, once, and recorded in MANIFEST.json, which is also the fornace-models
 # sources.json and Imagineer's distribution manifest. Nothing downstream hashes at runtime.
 set -euo pipefail
 src=${1:?source release} build=${2:?build dir} root=${3:?store dir} imagineer=${4:?imagineer kernels commit} prefix=${5:?r2 prefix}

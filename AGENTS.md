@@ -8,7 +8,7 @@ Accelerated Apple Silicon runtime and multi-capability perception/alignment engi
 | --- | --- |
 | Code Repository | `/Users/ffrappo/works/repos/wevisone-vl` (`matchbox::github/Fornace/wevisone-vl`) |
 | Released model (safetensors, tokenizer, decoder .pt) | `/Users/ffrappo/Models/wevisone-vl-2b` |
-| Resident release (Imagineer, Eugeny, agents) | `/Users/ffrappo/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261108c` (`MANIFEST.json`), installed by `~/works/repos/mac-models/install.sh wevisone-vl-2b` |
+| Resident release (Imagineer, Eugeny, agents) | `/Users/ffrappo/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261108c` (`MANIFEST.json`), installed by `~/works/repos/fornace-models/install.sh wevisone-vl-2b` |
 | Remote release | R2 `fornace-models/wevisone-vl-2b-resident-20261108c/` |
 | Shared skill | `skills/wevis/`, linked from `~/.agents/skills/wevis` |
 | Resident receipts | `/Users/ffrappo/works/artifacts/wevisone-vl/consolidation-20261108/`, `wevis-switch-20261108/` |

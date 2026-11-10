@@ -54,7 +54,7 @@ python3 benchmarks/bench_capabilities.py
 `wevisone-resident` runs WeVisOne-VL-2B on Metal 4 (Swift and Objective-C++, Imagineer's BF16 kernels) with the released mask decoder in FP32 on Accelerate. One process per user serves referring, detection, points, counting, OCR and OCR grounding, visual prompts, presence, box likelihood and scores, and alpha mattes over `~/Library/Application Support/WeVis/resident.sock`. Imagineer and Eugeny both use it.
 
 ```bash
-~/works/repos/mac-models/install.sh wevisone-vl-2b      # release from R2, BLAKE3 checked once
+~/works/repos/fornace-models/install.sh wevisone-vl-2b      # release from R2, BLAKE3 checked once
 skills/wevis/scripts/wevis.py photo.png --select "the red apple"
 ```
 
