@@ -214,7 +214,7 @@ typedef struct {
     int32_t query_box_bins[4];
 
     double vlm_forward_ms;  // the single suffix prefill command buffer, GPU time
-    double decoder_ms;      // the single FP32 Accelerate CPU decoder, wall time
+    double decoder_ms;      // the single FP32 Metal decoder, wall time
     double total_ms;        // wall clock for the call, host work included
 } wevis_training_capture_result;
 

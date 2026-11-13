@@ -100,7 +100,7 @@ struct BoxScoreOutput {
     std::vector<double> mass_shares;
     int best_index = 0;
     double vlm_forward_ms = 0.0; // the single suffix prefill command buffer, GPU time
-    double decoder_ms = 0.0;     // the single FP32 Accelerate CPU decoder, wall time
+    double decoder_ms = 0.0;     // the single FP32 Metal decoder, wall time
     double total_ms = 0.0;       // wall clock for the call, host work included
 };
 

@@ -17,10 +17,16 @@ tree another session is editing: the Makefile compiles its `TextBPETokenizer.swi
 The runtime uses the real 2B BF16 model, 1024-wide 24-block vision tower, 2048-wide 28-block
 language model, untied 152680-row head, M-RoPE and four pre-merge taps. The host is a classic
 tracked-resource `MTLCommandQueue` with Metal 4.1 shaders. The released 9,511,460-parameter
-decoder is native FP32 **Accelerate CPU**; a Metal decoder implementation is not claimed.
+decoder runs the same way, as FP32 Metal compute in `wevis_decoder_kernels.metal`: a unified
+tiled conv / transposed-conv / 1x1-block GEMM plus the norm, activation, resize, shuffle,
+attention and deformable-attention kernels, on the runtime's own device and queue. The
+Accelerate/vDSP CPU decoder this replaces is deleted.
 
 `export_decoder_weights.py` converts the released 296-tensor decoder to safetensors and
-checks exact tensor-byte readback. No inference is performed by the exporter.
+checks exact tensor-byte readback. No inference is performed by the exporter. `parity.mm`
+feeds the CPU release's own training captures (rgb canvas, taps, teacher state, box and
+reference logits) through the Metal decoder and reports per-pixel logit and alpha
+differences; `WEVIS_PARITY_QUERIES=N` decodes the capture N times in one request.
 
 ## Execution
 
@@ -139,9 +145,38 @@ most. The load at process start runs only while the lock is free (`WEVIS_PRELOAD
 otherwise), and a deferred load happens in the first request. `--external-gpu-lock` is for a complete bounded run started under `lockf`: the lock file's
 recorded pid or process group must then belong to the service's process group.
 
-## Current state, 8 November 2026
+## Current state, 13 November 2026
 
-Receipts: `~/works/artifacts/wevisone-vl/consolidation-20261108/`. M5 Max, 48 GB, macOS Low
+The mask decoder runs on Metal (release `20261113m`, staged at
+`~/Models/wevisone-vl-2b-resident-20261113m` beside the installed `20261108c`, which still
+serves the shared socket). Every box of a request decodes together: the visual encoder,
+pixel fusion and mask predictor run once per image and the alpha cascade runs as
+query-batched command buffers, chunked only by a memory budget. The weights stay mmapped
+behind one no-copy shared buffer; tensors whose payload offset is not 16-byte aligned get
+one staged copy on first use. The BoxFourierEncoder stays on the host: its frequencies
+reach 2^31, where one ulp of the argument changes `sinf` completely, so the released libm
+result is reproduced exactly rather than a GPU transcendental.
+
+Parity with the released CPU decoder, measured by `parity.mm` on the CPU release's own
+training captures of the six comparison pictures (same taps, teacher states, boxes and
+reference logits): the S/1 logits match with max absolute difference 6.1e-5 over all
+1,048,576 pixels per picture, and the published uint8 alphas differ by at most 1 of 255.
+Through the resident socket the matting and segmentation arms return the same boxes and
+alphas as the installed CPU release on all twelve requests. `WEVIS_PARITY_QUERIES=4`
+decodes each capture four times in one request; every query plane reproduces the CPU
+decoder's own four-query result within 8e-5.
+
+M5 Max, 48 GB, powermode 2, GPU lock lent (13 November,
+`~/works/artifacts/imagineer/release-20261113/wevis-matte-comparison/summary.json`,
+`metal_decoder` entries beside the 13 November CPU numbers):
+
+| Decoder | ms per box |
+| --- | --- |
+| CPU Accelerate, 13 November, six pictures | 2,614 to 3,206 |
+| Metal, same six pictures, same requests | 257 to 263 (first request in a process 355 to 494) |
+
+Earlier receipts, 8 November 2026:
+`~/works/artifacts/wevisone-vl/consolidation-20261108/`. M5 Max, 48 GB, macOS Low
 Power Mode on AC (`pmset powermode 1`) during every run, so absolute times are capped; each
 comparison below ran inside one GPU-locked session. Card settings, 512-token pixel budget,
 1024 x 1024 bottle label (484 image tokens).
@@ -166,7 +201,7 @@ SHA-256 and paid about 0.5 s of first-touch work in its first request (runtime 8
 with a warm page cache answered in 1,369 ms. A new image then ran in 218 to 799 ms and a repeated
 one in 64 to 193 ms; the client added 60 to 104 ms of socket and base64 for a 1.2 MB PNG.
 `presence` and `box_likelihood` took 50 to 57 ms per forward and one `matte` 3,972 ms, of which
-3,914 ms is the CPU decoder. A second producer on the socket exited 0, the idle exit removed the
+3,914 ms was the then-current CPU decoder (the Metal decoder measures 257 to 263 ms). A second producer on the socket exited 0, the idle exit removed the
 socket, and all 32 cohort requests emitted the same ids as the previous published release. Request
 transport no longer rescans the request for its newline (quadratic) and decodes base64 from UTF-8
 bytes (53 ms to 1.2 ms on 2.6 MB).

@@ -9,13 +9,13 @@ metadata:
 
 # WeVis
 
-`wevisone-resident` runs tencent/WeVisOne-VL-2B on Metal 4 with the WeVis mask decoder on the
-CPU. One process per user keeps the weights and a per-image cache, and answers newline-delimited
+`wevisone-resident` runs tencent/WeVisOne-VL-2B on Metal 4, the mask decoder included. One process per user keeps the weights and a per-image cache, and answers newline-delimited
 JSON on `~/Library/Application Support/WeVis/resident.sock`. Imagineer's text selection and
 Eugeny's `/v1/eugeny/ground` and SystemOne `wevis` backend use this same process.
 
-Source: `github.com/Fornace/wevisone-vl` (`native/resident`). Release:
-`~/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261108c`.
+Source: `github.com/Fornace/wevisone-vl` (`native/resident`). Installed release:
+`~/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261108c` (CPU decoder); the
+Metal-decoder release is staged beside it at `~/Models/wevisone-vl-2b-resident-20261113m`.
 
 ## Install
 
@@ -72,8 +72,13 @@ The full request and reply fields are in [docs/protocol.md](docs/protocol.md).
 
 ## Measured
 
-M5 Max 48 GB, Low Power Mode on AC (`pmset powermode 1`), GPU lock held, 8 November 2026
-(`~/works/artifacts/wevisone-vl/wevis-switch-20261108/`):
+Metal decoder, M5 Max 48 GB, powermode 2, GPU lock lent, 13 November
+(`~/works/artifacts/imagineer/release-20261113/wevis-matte-comparison/summary.json`):
+same boxes as the CPU release on all six pictures, alphas within 1 of 255 per pixel,
+257 to 263 ms per box (the CPU decoder of the installed release takes 2,614 to 3,206).
+
+CPU-era figures, M5 Max 48 GB, Low Power Mode on AC (`pmset powermode 1`), GPU lock held,
+8 November 2026 (`~/works/artifacts/wevisone-vl/wevis-switch-20261108/`):
 
 | | ms |
 | --- | --- |
@@ -83,7 +88,8 @@ M5 Max 48 GB, Low Power Mode on AC (`pmset powermode 1`), GPU lock held, 8 Novem
 | Referring, new image (runtime) | 218 to 799; once 2,342 when decoding the PNG took 1.3 s |
 | Referring, repeated image (runtime) | 64 to 193 |
 | `presence` / `box_likelihood` (4 candidates), one forward | 50 to 57 |
-| `matte`, one box (CPU decoder) | 3,972 |
+| `matte`, one box (CPU decoder, 8 November release) | 3,972 |
+| `matte`/`segmentation` decoder, Metal (13 November) | 257 to 263 per box; several boxes decode in one request |
 
 The socket, base64 and JSON added 60 to 104 ms at the client for a 1.2 MB PNG. Over 32 cohort
 requests the ids were token-identical to the previous published release.
