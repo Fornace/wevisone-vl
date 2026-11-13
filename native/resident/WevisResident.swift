@@ -73,21 +73,22 @@ final class WevisResident: @unchecked Sendable {
             throw WevisError(cancelled ? "cancelled" : "runtime", wevisErrorText(error))
         }
         let openMS = elapsed(loadStart)
-        do { try warm(opened, tok: tok, prefix: ids, generation: snap.generation, cancellation: cancellation) }
+        var decoderWarmMS = 0.0
+        do { decoderWarmMS = try warm(opened, tok: tok, prefix: ids, generation: snap.generation, cancellation: cancellation) }
         catch { wevis_session_close(opened); throw error }
         guard !wevis_cancel_is_requested(cancellation) else {
             wevis_session_close(opened)
             throw WevisError("cancelled", "Client disconnected after model load")
         }
         loadedMS = elapsed(loadStart)
-        fputs(String(format: "WEVIS_LOADED open_ms=%.1f warm_ms=%.1f\n", openMS, loadedMS - openMS), stderr)
+        fputs(String(format: "WEVIS_LOADED open_ms=%.1f warm_ms=%.1f decoder_warm_ms=%.1f\n", openMS, loadedMS - openMS, decoderWarmMS), stderr)
         session = opened; snapshot = snap; tokenizer = tok; prefixTokens = ids
         return (opened, tok, snap)
     }
     private var loadedMS = 0.0
 
     private func warm(_ sess: OpaquePointer, tok: TextBPETokenizer, prefix: [Int32], generation gen: WevisGeneration,
-                      cancellation: OpaquePointer) throws {
+                      cancellation: OpaquePointer) throws -> Double {
         // A textured image at the full pixel budget, so pools and KV reach the size real requests use.
         let side = 1024
         var pixels = [UInt8](repeating: 0, count: side * side * 4)
@@ -115,11 +116,33 @@ final class WevisResident: @unchecked Sendable {
                 }
             }
         }
-        wevis_free_generate_result(&native)
-        wevis_session_clear_cache(sess)
         guard ok else {
+            wevis_free_generate_result(&native)
             throw WevisError(wevis_cancel_is_requested(cancellation) ? "cancelled" : "runtime", "Load warm-up failed: \(wevisErrorText(error))")
         }
+        // Warm the mask decoder on the same cached image: the first matte in the app
+        // must not pay the decoder's pool growth and first-dispatch work. The teacher
+        // row is synthetic zeros; the decoder only needs to run its real kernels.
+        let warmImage = native.prefix.image_id
+        wevis_free_generate_result(&native)
+        var alphas: UnsafeMutablePointer<UInt8>? = nil
+        var decoderMS = 0.0
+        let teacherRow = [Float](repeating: 0, count: 2048)
+        let warmBox: [Float] = [0.1, 0.1, 0.9, 0.9]
+        let masksWarmed = teacherRow.withUnsafeBufferPointer { teacher in
+            warmBox.withUnsafeBufferPointer { box in
+                wevis_session_decode_masks(sess, warmImage, gen.min_pixels, gen.max_pixels,
+                                           Int32(side), Int32(side), teacher.baseAddress, box.baseAddress, Int32(1),
+                                           &alphas, nil, nil, &decoderMS, &error, error.count)
+            }
+        }
+        if let alphas = alphas { wevis_free_bytes(alphas) }
+        wevis_session_clear_cache(sess)
+        guard masksWarmed else {
+            throw WevisError(wevis_cancel_is_requested(cancellation) ? "cancelled" : "runtime",
+                             "Load warm-up matte failed: \(wevisErrorText(error))")
+        }
+        return decoderMS
     }
 
     // Identity is the release manifest recorded at publish. The producer admitted each listed

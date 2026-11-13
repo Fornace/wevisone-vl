@@ -408,7 +408,6 @@ kernel void wevis_d_gn_apply_f32(
 {
     if (index >= size_t(p.channels) * p.plane) return;
     const uint c = uint(index / p.plane);
-    const uint e = uint(index % p.plane);
     const uint g = c / p.groupChannels;
     // Batched maps share one affine vector across queries: the channel index
     // wraps at the checkpoint's own width.
