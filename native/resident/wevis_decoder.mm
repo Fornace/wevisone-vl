@@ -426,7 +426,7 @@ struct RowGemmParams {
 };
 struct GnStatsParams { uint32_t groups, groupChannels, plane, chunkElems, chunks; };
 struct GnFinalParams { uint32_t groups, chunks, groupChannels, plane; float eps; };
-struct GnApplyParams { uint32_t channels, groupChannels, plane; };
+struct GnApplyParams { uint32_t channels, groupChannels, plane, affineChannels; };
 struct LnChannelsParams { uint32_t channels, plane; float eps; };
 struct LnRowsParams { uint32_t rows, dim; float eps; };
 struct FilmParams { uint32_t plane, channels, queries; };
@@ -627,7 +627,10 @@ struct Forward {
     // query's channels independently: groups = queries * gn_groups(outC)).
     void groupNorm(Phase &ph, id<MTLBuffer> x, uint32_t channels, uint32_t plane,
                    const std::string &weightName, const std::string &biasName,
-                   uint32_t groupsOverride = 0) const {
+                   uint32_t groupsOverride = 0, uint32_t affineChannels = 0) const {
+        // Batched maps normalize each query's channels independently but share
+        // the checkpoint's affine vectors: affineChannels is the tensor width.
+        if (affineChannels == 0u) affineChannels = channels;
         const uint32_t groups = groupsOverride != 0u
             ? groupsOverride
             : static_cast<uint32_t>(gn_groups(static_cast<int>(channels), kGnGroups));
@@ -666,9 +669,10 @@ struct Forward {
         ap.channels = channels;
         ap.groupChannels = gs;
         ap.plane = plane;
+        ap.affineChannels = affineChannels != channels ? affineChannels : 0u;
         [ph.encoder setBuffer:x offset:0 atIndex:0];
-        g.bind(ph.encoder, need(weightName, {int64_t(channels)}), 1);
-        g.bind(ph.encoder, need(biasName, {int64_t(channels)}), 2);
+        g.bind(ph.encoder, need(weightName, {int64_t(affineChannels)}), 1);
+        g.bind(ph.encoder, need(biasName, {int64_t(affineChannels)}), 2);
         [ph.encoder setBuffer:mean offset:0 atIndex:3];
         [ph.encoder setBuffer:rstd offset:0 atIndex:4];
         Gpu::bindConstant(ph.encoder, &ap, sizeof(ap), 5);
@@ -871,6 +875,7 @@ struct Forward {
     void groupNormSlice(Phase &ph, id<MTLBuffer> x, size_t byteOffset, uint32_t channels,
                         uint32_t plane, const std::string &weightName,
                         const std::string &biasName) const {
+        const uint32_t affineChannels = channels;
         // The apply kernel reads x with the same offset trick as every other
         // dispatch: bind the buffer at its slice offset.
         const uint32_t groups =
@@ -909,9 +914,10 @@ struct Forward {
         ap.channels = channels;
         ap.groupChannels = gs;
         ap.plane = plane;
+        ap.affineChannels = 0u;
         [ph.encoder setBuffer:x offset:(NSUInteger)byteOffset atIndex:0];
-        g.bind(ph.encoder, need(weightName, {int64_t(channels)}), 1);
-        g.bind(ph.encoder, need(biasName, {int64_t(channels)}), 2);
+        g.bind(ph.encoder, need(weightName, {int64_t(affineChannels)}), 1);
+        g.bind(ph.encoder, need(biasName, {int64_t(affineChannels)}), 2);
         [ph.encoder setBuffer:mean offset:0 atIndex:3];
         [ph.encoder setBuffer:rstd offset:0 atIndex:4];
         Gpu::bindConstant(ph.encoder, &ap, sizeof(ap), 5);
@@ -1200,7 +1206,7 @@ struct Forward {
         const uint32_t perQueryGroups =
             static_cast<uint32_t>(gn_groups(kCascade, kGnGroups)); // 16
         groupNorm(ph, out, qc * kCascade, h * w, prefix + ".1.weight", prefix + ".1.bias",
-                  qc * perQueryGroups);
+                  qc * perQueryGroups, kCascade);
         gelu(ph, out, static_cast<size_t>(qc) * kCascade * h * w);
         return out;
     }
@@ -1218,11 +1224,11 @@ struct Forward {
             const std::string root = fmt("%s.%d", prefix.c_str(), b);
             copy(ph, feature, leg, static_cast<size_t>(qc) * kCascade * h * w);
             groupNorm(ph, leg, qc * kCascade, h * w, root + ".net.0.weight",
-                      root + ".net.0.bias", qc * perQueryGroups);
+                      root + ".net.0.bias", qc * perQueryGroups, kCascade);
             gelu(ph, leg, static_cast<size_t>(qc) * kCascade * h * w);
             conv3x3Batch(ph, root + ".net.2.weight", leg, scratch, qc, kCascade, kCascade, h, w);
             groupNorm(ph, scratch, qc * kCascade, h * w, root + ".net.3.weight",
-                      root + ".net.3.bias", qc * perQueryGroups);
+                      root + ".net.3.bias", qc * perQueryGroups, kCascade);
             gelu(ph, scratch, static_cast<size_t>(qc) * kCascade * h * w);
             // feature += conv(scratch)
             std::array<id<MTLBuffer>, 5> blocks = {scratch, scratch, scratch, scratch, scratch};
@@ -1383,6 +1389,7 @@ struct Forward {
             id<MTLBuffer> ps1 =
                 projectQuery(ph, "highres_refine.previous_s1", sig1, 0, qc, "c.ps1", s1, s1);
             id<MTLBuffer> feat2 = g.pooled("c.feat2", qc * kCascade * s2Plane * 4);
+
             id<MTLBuffer> up21 = g.pooled("c.up21", qc * kCascade * s1Plane * 4);
             tconv(ph, "highres_refine.up_s2_to_s1.weight", feat2, up21, qc, kCascade, s2, s2);
             id<MTLBuffer> sem1 = g.pooled("c.sem1", static_cast<size_t>(kCascade) * s1Plane * 4);

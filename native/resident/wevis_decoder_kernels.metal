@@ -88,7 +88,9 @@ kernel void wevis_d_conv_gemm_f32(
             const size_t at = (size_t)(k % p.inC) * p.outC + row % p.outC;
             return aWeights[at * 16u + (k / p.inC)];
         }
-        return aWeights[(size_t)row * p.kTotal + k];
+        // The weight is shared across queries: its row is the per-query output
+        // channel, never the batched C row q * outC + co.
+        return aWeights[(size_t)(row % p.outC) * p.kTotal + k];
     };
 
     auto gemmBlock = [&](uint k, uint & b, uint & ci) -> bool {
@@ -392,6 +394,7 @@ struct WevisDGnApply {
     uint channels;
     uint groupChannels;
     uint plane;
+    uint affineChannels;  // 0: per-channel affine spans all channels (shared weights)
 };
 
 kernel void wevis_d_gn_apply_f32(
@@ -407,8 +410,11 @@ kernel void wevis_d_gn_apply_f32(
     const uint c = uint(index / p.plane);
     const uint e = uint(index % p.plane);
     const uint g = c / p.groupChannels;
-    const float scale = rstd[g] * weight[c];
-    const float offset = bias[c] - mean[g] * scale;
+    // Batched maps share one affine vector across queries: the channel index
+    // wraps at the checkpoint's own width.
+    const uint a = p.affineChannels != 0u ? c % p.affineChannels : c;
+    const float scale = rstd[g] * weight[a];
+    const float offset = bias[a] - mean[g] * scale;
     x[index] = x[index] * scale + offset;
 }
 

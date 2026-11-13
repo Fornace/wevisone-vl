@@ -212,9 +212,20 @@ int main(int argc, char **argv) {
                 taps.data.data() + 2 * 1024ull * gh * gw, taps.data.data() + 3 * 1024ull * gh * gw};
             wevis::DecoderOutput out;
             std::string runError;
+            // Decode the same teacher state and box twice in one request: both
+            // query planes must reproduce the CPU reference, proving the
+            // query-batched cascade is per-query exact.
+            const int queries = getenv("WEVIS_PARITY_QUERIES") != nullptr
+                ? atoi(getenv("WEVIS_PARITY_QUERIES")) : 1;
+            std::vector<float> tsegN(tseg.data.begin(), tseg.data.end());
+            std::vector<float> boxesN;
+            for (int q = 0; q < queries; ++q) {
+                tsegN.insert(tsegN.end(), tseg.data.begin(), tseg.data.end());
+                boxesN.insert(boxesN.end(), boxes01, boxes01 + 4);
+            }
             const auto t0 = std::chrono::steady_clock::now();
-            if (!decoder.forward(rgb.data.data(), tapPtrs, gh, gw, tseg.data.data(), boxes01, 1,
-                                 false, nullptr, out, runError)) {
+            if (!decoder.forward(rgb.data.data(), tapPtrs, gh, gw, tsegN.data(),
+                                 boxesN.data(), queries, false, nullptr, out, runError)) {
                 fprintf(stderr, "%s: forward: %s\n", dir.c_str(), runError.c_str());
                 ++failures;
                 continue;
@@ -237,12 +248,35 @@ int main(int argc, char **argv) {
                 alphaMax = std::max(alphaMax, da > db ? da - db : db - da);
                 alphaSum += std::fabs(double(da) - double(db));
             }
+            if (getenv("WEVIS_DUMP_OUT") != nullptr) {
+                const std::string stem = dir.substr(dir.find_last_of('/') + 1);
+                FILE *f = fopen((std::string(getenv("WEVIS_DUMP_OUT")) + "/" + stem + "-s1.f32").c_str(), "wb");
+                if (f) { fwrite(out.mask_logits.data(), 4, out.mask_logits.size(), f); fclose(f); }
+                f = fopen((std::string(getenv("WEVIS_DUMP_OUT")) + "/" + stem + "-coarse.f32").c_str(), "wb");
+                if (f) { fwrite(out.mask_logits_coarse.data(), 4, out.mask_logits_coarse.size(), f); fclose(f); }
+                f = fopen((std::string(getenv("WEVIS_DUMP_OUT")) + "/" + stem + "-aux.f32").c_str(), "wb");
+                if (f) { fwrite(out.mask_logits_aux.data(), 4, out.mask_logits_aux.size(), f); fclose(f); }
+            }
             const size_t n = reference.data.size();
-            printf("%-8s grid=%dx%d wall=%.1fms gpu=%.1fms logits max|d|=%.6f mean|d|=%.7f "
+            printf("%-8s q=%d grid=%dx%d wall=%.1fms gpu=%.1fms logits max|d|=%.6f mean|d|=%.7f "
                    "finite=%ld/%zu alpha_u8 max|d|=%u mean|d|=%.4f\n",
-                   dir.substr(dir.find_last_of('/') + 1).c_str(), gh, gw, wallMs, out.forward_gpu_ms,
-                   maxAbs, sumAbs / n, finite, n, alphaMax, alphaSum / n);
+                   dir.substr(dir.find_last_of('/') + 1).c_str(), queries, gh, gw, wallMs,
+                   out.forward_gpu_ms, maxAbs, sumAbs / n, finite, n, alphaMax, alphaSum / n);
             if (finite != long(n)) ++failures;
+            if (queries > 1) {
+                // every query plane must match the reference equally
+                double planeMax = 0.0;
+                for (int q = 1; q < queries; ++q) {
+                    for (size_t i = 0; i < n; ++i) {
+                        planeMax = std::max(planeMax, std::fabs(
+                            double(out.mask_logits[static_cast<size_t>(q) * n + i])
+                            - double(reference.data[i])));
+                    }
+                }
+                printf("         query planes vs reference: max|d| over planes 1..%d = %.6f\n",
+                       queries - 1, planeMax);
+                if (planeMax > 1e-3) ++failures;
+            }
         }
         return failures == 0 ? 0 : 1;
     }
