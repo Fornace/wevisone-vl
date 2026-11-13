@@ -795,8 +795,9 @@ kernel void wevis_d_selfattn_f32(
     const uint h = gid.x;
     const uint off = h * 24u;
     device const float *qp = qkv + size_t(q) * 576u + off;
-    device const float *kp = qkv + size_t(q) * 576u + 192u + off;
-    device const float *vp = qkv + size_t(q) * 576u + 384u + off;
+    // The K block base: every query's scores run over all K rows, so the row
+    // offset of the current query must not shift the key gather.
+    device const float *kp = qkv + 192u + off;
     float scores[64];
     float mx = -INFINITY;
     for (uint k = 0u; k < p.queries; ++k) {

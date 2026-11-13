@@ -160,21 +160,44 @@ int main(int argc, char **argv) {
         }
         int failures = 0;
         for (int a = 1; a < argc; ++a) {
-            const std::string dir = argv[a];
-            auto tensors = loadSafetensors(dir + "/teacher.safetensors");
+            const std::string arg = argv[a];
+            std::string dir = arg;
+            decltype(loadSafetensors("")) tensors;
+            bool v2 = false;
+            try {
+                tensors = loadSafetensors(dir + "/teacher.safetensors");
+            } catch (const std::exception &) {
+                v2 = true;
+            }
+            if (v2) {
+                // v2 multi-box capture: <stem>.safetensors + <stem>.json, distinct boxes, the
+                // CPU decoder's own Q-box output planes as the reference.
+                dir = arg;
+                tensors = loadSafetensors(dir + ".safetensors");
+                if (tensors.empty()) { fprintf(stderr, "%s: no capture\n", arg.c_str()); ++failures; continue; }
+            }
             const Tensor &rgb = tensors.at("decoder_rgb");
             const Tensor &taps = tensors.at("premerge_taps");
             const Tensor &tseg = tensors.at("teacher_t_seg");
-            const Tensor &reference = tensors.at("teacher_mask_logits");
+            const Tensor &reference = tensors.at(v2 ? "teacher_mask_logits" : "teacher_mask_logits");
             const int gh = static_cast<int>(taps.shape[2]);
             const int gw = static_cast<int>(taps.shape[3]);
+            float boxes01[4];
+            int queries = 1;
+            std::vector<float> boxesN, tsegN(tseg.data.begin(), tseg.data.end());
+            if (v2) {
+                const Tensor &capturedBoxes = tensors.at("teacher_boxes01");
+                queries = static_cast<int>(capturedBoxes.shape[0]);
+                boxesN = capturedBoxes.data;
+                if (tseg.shape[0] != queries) { fprintf(stderr, "%s: t_seg rows != boxes\n", arg.c_str()); ++failures; continue; }
+            } else {
             // capture.json holds the source box in pixels; the capture is
             // 1024-canonical so normalized coordinates are box/1024.
             FILE *cj = fopen((dir + "/capture.json").c_str(), "r");
             char buf[8192];
-            const size_t got = fread(buf, 1, sizeof(buf) - 1, cj);
+            const size_t got = cj ? fread(buf, 1, sizeof(buf) - 1, cj) : 0;
+            if (cj) fclose(cj);
             buf[got] = 0;
-            fclose(cj);
             std::string json(buf);
             auto findArray = [&](const char *key) -> std::vector<double> {
                 std::vector<double> v;
@@ -203,26 +226,24 @@ int main(int argc, char **argv) {
             if (box.size() != 4) { fprintf(stderr, "%s: bad box\n", dir.c_str()); ++failures; continue; }
             // The protocol normalizes boxes by the source dimensions, dividing
             // in double and casting once, exactly as the Swift caller does.
-            float boxes01[4];
             for (int i = 0; i < 4; ++i) {
                 boxes01[i] = static_cast<float>(double(box[i]) / double(dims[i & 1]));
+            }
+            // Decode the same teacher state and box twice in one request: both
+            // query planes must reproduce the CPU reference, proving the
+            // query-batched cascade is per-query exact.
+            queries = getenv("WEVIS_PARITY_QUERIES") != nullptr
+                ? atoi(getenv("WEVIS_PARITY_QUERIES")) : 1;
+            for (int q = 0; q < queries; ++q) {
+                tsegN.insert(tsegN.end(), tseg.data.begin(), tseg.data.end());
+                boxesN.insert(boxesN.end(), boxes01, boxes01 + 4);
+            }
             }
             const float *tapPtrs[4] = {
                 taps.data.data(), taps.data.data() + 1024ull * gh * gw,
                 taps.data.data() + 2 * 1024ull * gh * gw, taps.data.data() + 3 * 1024ull * gh * gw};
             wevis::DecoderOutput out;
             std::string runError;
-            // Decode the same teacher state and box twice in one request: both
-            // query planes must reproduce the CPU reference, proving the
-            // query-batched cascade is per-query exact.
-            const int queries = getenv("WEVIS_PARITY_QUERIES") != nullptr
-                ? atoi(getenv("WEVIS_PARITY_QUERIES")) : 1;
-            std::vector<float> tsegN(tseg.data.begin(), tseg.data.end());
-            std::vector<float> boxesN;
-            for (int q = 0; q < queries; ++q) {
-                tsegN.insert(tsegN.end(), tseg.data.begin(), tseg.data.end());
-                boxesN.insert(boxesN.end(), boxes01, boxes01 + 4);
-            }
             const auto t0 = std::chrono::steady_clock::now();
             if (!decoder.forward(rgb.data.data(), tapPtrs, gh, gw, tsegN.data(),
                                  boxesN.data(), queries, false, nullptr, out, runError)) {
@@ -263,7 +284,23 @@ int main(int argc, char **argv) {
                    dir.substr(dir.find_last_of('/') + 1).c_str(), queries, gh, gw, wallMs,
                    out.forward_gpu_ms, maxAbs, sumAbs / n, finite, n, alphaMax, alphaSum / n);
             if (finite != long(n)) ++failures;
-            if (queries > 1) {
+            if (v2) {
+                // every box plane against its own reference plane
+                const size_t plane = static_cast<size_t>(out.height) * out.width;
+                for (int q = 0; q < queries; ++q) {
+                    double pm = 0.0; uint32_t pa = 0;
+                    for (size_t i = 0; i < plane; ++i) {
+                        const double a = out.mask_logits[static_cast<size_t>(q) * plane + i];
+                        const double b = reference.data[static_cast<size_t>(q) * plane + i];
+                        pm = std::max(pm, std::fabs(a - b));
+                        const uint32_t da = uint32_t(std::lround(255.0 / (1.0 + std::exp(-a))));
+                        const uint32_t db = uint32_t(std::lround(255.0 / (1.0 + std::exp(-b))));
+                        pa = std::max(pa, da > db ? da - db : db - da);
+                    }
+                    printf("         box %d: logits max|d|=%.6f alpha_u8 max|d|=%u\n", q, pm, pa);
+                    if (pm > 1e-3 || pa > 1) ++failures;
+                }
+            } else if (queries > 1) {
                 // every query plane must match the reference equally
                 double planeMax = 0.0;
                 for (int q = 1; q < queries; ++q) {
