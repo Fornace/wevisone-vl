@@ -3,7 +3,7 @@
 Producer: `wevisone-vl/native/resident`. One producer process per user holds the 2B weights, an
 image cache (vision taps, mask canvas and prefix KV per image) and the mask decoder, and serves
 every consumer over one Unix-domain socket. The installed release is
-`~/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261108c`. Imagineer's text
+`~/Models/wevisone-vl-2b-current` -> `wevisone-vl-2b-resident-20261113m`. Imagineer's text
 selection, Eugeny's `/v1/eugeny/ground` route and its SystemOne `wevis` backend all use it. The
 shared agent skill is [`skills/wevis`](../../skills/wevis/SKILL.md).
 
@@ -147,9 +147,7 @@ recorded pid or process group must then belong to the service's process group.
 
 ## Current state, 13 November 2026
 
-The mask decoder runs on Metal (release `20261113m`, staged at
-`~/Models/wevisone-vl-2b-resident-20261113m` beside the installed `20261108c`, which still
-serves the shared socket). Every box of a request decodes together: the visual encoder,
+The mask decoder runs on Metal (release `20261113m`, installed and published 13 November). Every box of a request decodes together: the visual encoder,
 pixel fusion and mask predictor run once per image and the alpha cascade runs as
 query-batched command buffers, chunked only by a memory budget. The weights stay mmapped
 behind one no-copy shared buffer; tensors whose payload offset is not 16-byte aligned get

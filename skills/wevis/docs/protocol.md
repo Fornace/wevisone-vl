@@ -51,7 +51,7 @@ Primitive replies have schema `wevisone-primitive/v1` with `image {bytes, width,
 ## Identity
 
 `result.model.release` is the store name of the loaded release (for example
-`wevisone-vl-2b-resident-20261108c`); `admission` is `manifest_byte_sizes`. The digests in
+`wevisone-vl-2b-resident-20261113m`); `admission` is `manifest_byte_sizes`. The digests in
 `model` are copied from `MANIFEST.json`, not computed. The image cache matches repeated
 images by their exact encoded bytes; `image.bytes` echoes the encoded size.
 
