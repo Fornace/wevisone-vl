@@ -2898,8 +2898,10 @@ bool wevis::WeVisNativeRuntime::load(const std::string &modelSafetensorsPath,
             const double weightsMilliseconds = millisecondsSince(start) - deviceMilliseconds;
             impl_->throwIfCancelled("mask decoder");
             std::string decoderError;
-            const bool decoderLoaded =
-                impl_->decoder.load(decoderSafetensorsPath, impl_->cancellation, decoderError);
+            const bool decoderLoaded = impl_->decoder.load(
+                decoderSafetensorsPath, (__bridge void *)impl_->device,
+                (__bridge void *)impl_->queue, (__bridge void *)impl_->library,
+                impl_->cancellation, decoderError);
             fprintf(stderr, "WEVIS_LOAD_PHASES device_and_pipelines_ms=%.1f weights_map_ms=%.1f decoder_ms=%.1f\n",
                     deviceMilliseconds, weightsMilliseconds,
                     millisecondsSince(start) - deviceMilliseconds - weightsMilliseconds);

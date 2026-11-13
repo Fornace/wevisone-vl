@@ -6,6 +6,7 @@
 #include "ImagineerTextVisionPrimitives.metal"
 #include "ImagineerVisionPrimitives.metal"
 #include "ImagineerVisionReferencePrimitives.metal"
+#include "wevis_decoder_kernels.metal"
 
 // ViT block MLP activation: gelu_pytorch_tanh.
 kernel void wevis_gelu_tanh_bf16(

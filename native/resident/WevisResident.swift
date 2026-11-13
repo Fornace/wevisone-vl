@@ -133,7 +133,7 @@ final class WevisResident: @unchecked Sendable {
          "generation_blake3": snap.blake3(roles.generation),
          "preprocessing_id": snap.manifest.preprocessing_id,
          "device": String(cString: wevis_session_device(sess)), "shader_language": "Metal4.1",
-         "queue": "MTLCommandQueue-tracked-resources", "decoder_execution": "Accelerate-FP32-CPU",
+         "queue": "MTLCommandQueue-tracked-resources", "decoder_execution": "Metal-FP32-GPU",
          "upstream": snap.manifest.upstream]
     }
 
@@ -369,7 +369,7 @@ final class WevisResident: @unchecked Sendable {
                 let png = try wevisGrayPNG(Data(bytes: alpha.advanced(by: index * width * height), count: width * height), width: width, height: height)
                 return ["ref": box.label, "obj_index": index, "alpha_base64": png.base64EncodedString(),
                         "source_width": width, "source_height": height, "alpha_width": width, "alpha_height": height,
-                        "matte_producer": "wevisone-mask-decoder-fp32", "decoder_execution": "Accelerate-CPU",
+                        "matte_producer": "wevisone-mask-decoder-fp32", "decoder_execution": "Metal-FP32-GPU",
                         "mask_foreground_percent": fg[index], "soft_edge_percent": soft[index],
                         "wevis_mask_decoder_sidecar_executed": true]
             }
@@ -509,7 +509,7 @@ final class WevisResident: @unchecked Sendable {
             defer { wevis_free_matte_result(&p) }
             let png = try wevisGrayPNG(Data(bytes: alpha, count: Int(p.width) * Int(p.height)), width: Int(p.width), height: Int(p.height))
             result = ["alpha_base64": png.base64EncodedString(), "box": box, "alpha_width": Int(p.width),
-                      "alpha_height": Int(p.height), "decoder_execution": "Accelerate-FP32-CPU", "decoder_ms": p.decoder_ms]
+                      "alpha_height": Int(p.height), "decoder_execution": "Metal-FP32-GPU", "decoder_ms": p.decoder_ms]
             info = vision(p.prefix); forwardMS = p.vlm_forward_ms
         case "box_likelihood":
             guard let rawCandidates = request["candidate_boxes"] as? [Any], !rawCandidates.isEmpty,

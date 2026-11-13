@@ -24,7 +24,6 @@ $(BUILD):
 
 $(BUILD)/wevis_decoder.o: wevis_decoder.mm wevis_decoder.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c wevis_decoder.mm -o $@
-
 $(BUILD)/wevis_vlm.o: wevis_vlm.mm wevis_vlm.h wevis_decoder.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c wevis_vlm.mm -o $@
 
@@ -37,7 +36,7 @@ $(BUILD)/libwevis.a: $(BUILD)/wevis_decoder.o $(BUILD)/wevis_vlm.o $(BUILD)/wevi
 
 lib: $(BUILD)/libwevis.a $(BUILD)/wevis_kernels.metallib
 
-$(BUILD)/wevis_kernels.metallib: wevis_kernels.metal $(KERNEL_INPUTS) Makefile | $(BUILD)
+$(BUILD)/wevis_kernels.metallib: wevis_kernels.metal wevis_decoder_kernels.metal $(KERNEL_INPUTS) Makefile | $(BUILD)
 	$(METAL) $(METALFLAGS) -c $< -o $(BUILD)/wevis_kernels.air
 	$(METALLIB) $(BUILD)/wevis_kernels.air -o $@
 
