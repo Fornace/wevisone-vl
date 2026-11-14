@@ -14,10 +14,13 @@ TOKENIZER := $(IMAGINEER)/Sources/ImagineerTokenizer/TextBPETokenizer.swift
 KERNEL_INPUTS := $(addprefix $(IMAGINEER_KERNELS)/,ImagineerPrimitives.metal ImagineerPrimitivesUtility.metal ImagineerTextBF16.metal ImagineerTextVisionPrimitives.metal ImagineerVisionPrimitives.metal ImagineerVisionReferencePrimitives.metal)
 SWIFT_SOURCES := WevisSupport.swift WevisTokens.swift WevisResident.swift WevisCapture.swift WevisService.swift
 
-all: $(BUILD)/wevisone-resident $(BUILD)/wevis_kernels.metallib
+all: $(BUILD)/native-vision-mask-resident $(BUILD)/wevisone-resident $(BUILD)/native_vision_mask.metallib $(BUILD)/wevis_kernels.metallib
 
-$(BUILD)/wevisone-resident: $(SWIFT_SOURCES) $(TOKENIZER) $(BUILD)/libwevis.a wevis_c_api.h module.modulemap
+$(BUILD)/native-vision-mask-resident: $(SWIFT_SOURCES) $(TOKENIZER) $(BUILD)/libwevis.a wevis_c_api.h module.modulemap
 	xcrun swiftc -swift-version 6 -O $(SWIFT_SOURCES) $(TOKENIZER) -I. -L$(BUILD) -lwevis -lc++ $(FRAMEWORKS) -o $@
+
+$(BUILD)/wevisone-resident: $(BUILD)/native-vision-mask-resident
+	ln -f $< $@
 
 $(BUILD):
 	mkdir -p $@
@@ -36,9 +39,12 @@ $(BUILD)/libwevis.a: $(BUILD)/wevis_decoder.o $(BUILD)/wevis_vlm.o $(BUILD)/wevi
 
 lib: $(BUILD)/libwevis.a $(BUILD)/wevis_kernels.metallib
 
-$(BUILD)/wevis_kernels.metallib: wevis_kernels.metal wevis_decoder_kernels.metal $(KERNEL_INPUTS) Makefile | $(BUILD)
+$(BUILD)/native_vision_mask.metallib: wevis_kernels.metal wevis_decoder_kernels.metal $(KERNEL_INPUTS) Makefile | $(BUILD)
 	$(METAL) $(METALFLAGS) -c $< -o $(BUILD)/wevis_kernels.air
 	$(METALLIB) $(BUILD)/wevis_kernels.air -o $@
+
+$(BUILD)/wevis_kernels.metallib: $(BUILD)/native_vision_mask.metallib
+	ln -f $< $@
 
 .PHONY: all clean lib
 clean:

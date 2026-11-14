@@ -149,15 +149,16 @@ final class WevisResident: @unchecked Sendable {
     // file by its byte size and hashed nothing.
     private func identity(_ sess: OpaquePointer, _ snap: WevisRelease) -> [String: Any] {
         let roles = snap.manifest.roles
-        return ["model_id": snap.manifest.model_id, "release": snap.manifest.store,
+        var out: [String: Any] = ["model_id": snap.manifest.model_id, "release": snap.manifest.store,
          "manifest": snap.manifestURL.path, "admission": "manifest_byte_sizes",
          "weights_blake3": snap.blake3(roles.weights), "decoder_blake3": snap.blake3(roles.decoder),
          "metallib_blake3": snap.blake3(roles.metallib), "tokenizer_blake3": snap.blake3(roles.tokenizer),
          "generation_blake3": snap.blake3(roles.generation),
          "preprocessing_id": snap.manifest.preprocessing_id,
          "device": String(cString: wevis_session_device(sess)), "shader_language": "Metal4.1",
-         "queue": "MTLCommandQueue-tracked-resources", "decoder_execution": "Metal-FP32-GPU",
-         "upstream": snap.manifest.upstream]
+         "queue": "MTLCommandQueue-tracked-resources", "decoder_execution": "Metal-FP32-GPU"]
+        if let upstream = snap.manifest.upstream, !upstream.isEmpty { out["upstream"] = upstream }
+        return out
     }
 
     private func vision(_ p: wevis_prefix_stats) -> [String: Any] {
@@ -392,7 +393,7 @@ final class WevisResident: @unchecked Sendable {
                 let png = try wevisGrayPNG(Data(bytes: alpha.advanced(by: index * width * height), count: width * height), width: width, height: height)
                 return ["ref": box.label, "obj_index": index, "alpha_base64": png.base64EncodedString(),
                         "source_width": width, "source_height": height, "alpha_width": width, "alpha_height": height,
-                        "matte_producer": "wevisone-mask-decoder-fp32", "decoder_execution": "Metal-FP32-GPU",
+                        "matte_producer": "native-vision-mask-decoder-fp32", "decoder_execution": "Metal-FP32-GPU",
                         "mask_foreground_percent": fg[index], "soft_edge_percent": soft[index],
                         "wevis_mask_decoder_sidecar_executed": true]
             }
@@ -402,7 +403,7 @@ final class WevisResident: @unchecked Sendable {
             "prompt": "<|im_start|>system\n\(gen.system_prompt)<|im_end|>\n<|im_start|>user\n<__media__>\(prompt)<|im_end|>\n<|im_start|>assistant\n"]
         if !referenceBoxes.isEmpty { echoed["reference_boxes"] = referenceBoxes }
         return ["schema": "wevisone-ground/v1", "ok": true,
-            "tool": ["name": "wevisone-resident", "producer": "wevisone-vl/native", "version": "2.0.0-candidate"],
+            "tool": ["name": "native-vision-mask-resident", "producer": "fornace/native-vision-mask", "version": "2.1.0"],
             "request": echoed, "result": result, "model": identity(sess, snap),
             "runtime": ["resident": true, "vision": vision(native.prefix)],
             "sampling": ["greedy": true, "max_new_tokens": maxTokens, "temperature": gen.temperature,

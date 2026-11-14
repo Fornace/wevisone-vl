@@ -26,12 +26,14 @@ struct WevisGeneration: Decodable {
     let system_prompt: String
     let stop_token_ids: [Int]
 
+    static let supportedModels: Set<String> = ["fornace/native-vision-mask", "native-vision-mask", "tencent/WeVisOne-VL-2B"]
+
     func validate() throws {
-        guard model == "tencent/WeVisOne-VL-2B", temperature == 0, !do_sample,
+        guard Self.supportedModels.contains(model), temperature == 0, !do_sample,
               repetition_penalty.isFinite, repetition_penalty >= 1,
               min_pixels > 0, max_pixels >= min_pixels, max_new_tokens > 0,
               !system_prompt.isEmpty, Set(stop_token_ids) == [151643, 151645] else {
-            throw WevisError("reference", "Unsupported WeVis generation contract")
+            throw WevisError("reference", "Unsupported vision-mask generation contract")
         }
     }
 }
@@ -62,11 +64,12 @@ struct WevisRelease {
         let model_id: String
         let preprocessing_id: String
         let roles: Roles
-        let upstream: String
+        let upstream: String?
         let files: [File]
     }
 
     static let schema = "wevisone-resident-release/v2"
+    static let supportedModels: Set<String> = ["native-vision-mask", "wevisone-vl-2b-resident"]
     let root: URL
     let manifestURL: URL
     let manifest: Manifest
@@ -85,10 +88,10 @@ struct WevisRelease {
         let manifest: Manifest
         do { manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL)) }
         catch { throw WevisError("release", "Cannot read \(manifestURL.path): \(error)") }
-        guard manifest.schema == schema, manifest.model == "wevisone-vl-2b-resident",
-              manifest.model_id == "tencent/WeVisOne-VL-2B",
+        guard manifest.schema == schema, Self.supportedModels.contains(manifest.model),
+              WevisGeneration.supportedModels.contains(manifest.model_id),
               manifest.preprocessing_id == "wevis-rgb8-bicubic-blockmajor-v1",
-              manifest.store == root.lastPathComponent, !manifest.upstream.isEmpty else {
+              manifest.store == root.lastPathComponent else {
             throw WevisError("release", "Unsupported release manifest \(manifestURL.path)")
         }
         var byPath: [String: File] = [:]

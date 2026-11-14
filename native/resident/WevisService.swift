@@ -428,7 +428,7 @@ final class WevisService: @unchecked Sendable {
 @main struct WevisServiceMain {
     static func main() {
         do {
-            let usage = WevisError("usage", "wevisone-resident --release DIR [--socket PATH] [--idle-seconds=N] [--external-gpu-lock]")
+            let usage = WevisError("usage", "native-vision-mask-resident --release DIR [--socket PATH] [--idle-seconds=N] [--external-gpu-lock]")
             var args = Array(CommandLine.arguments.dropFirst())[...]
             var release: String?, socket = WevisService.defaultSocket, seconds = 900.0, external = false
             while let arg = args.popFirst() {
@@ -457,7 +457,7 @@ final class WevisService: @unchecked Sendable {
             }
             withExtendedLifetime(signals) { dispatchMain() }
         } catch {
-            fputs("wevisone-resident: \(error)\n", stderr)
+            fputs("native-vision-mask-resident: \(error)\n", stderr)
             exit(1)
         }
     }
