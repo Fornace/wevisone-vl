@@ -40,8 +40,8 @@ struct WevisGeneration: Decodable {
 
 // Release identity is the MANIFEST.json written once at publish (BLAKE3 per file, recorded by
 // the publisher; fornace-models and Settings verify it once after a download). At runtime nothing is
-// hashed: every listed file must exist as a regular file at its recorded byte size, executables
-// must be executable, and the roles below must name listed files.
+// hashed: every listed file but the executable must exist as a regular file at its recorded byte
+// size, and the roles below must name listed files.
 struct WevisRelease {
     struct File: Decodable {
         let path: String
@@ -101,6 +101,9 @@ struct WevisRelease {
                   byPath.updateValue(file, forKey: file.path) == nil else {
                 throw WevisError("release", "Invalid manifest entry \(file.path)")
             }
+            // This process is the executable. A sandboxed app starts it from its own bundle,
+            // and its installer may not download one, so the store need not hold a copy.
+            if file.path == manifest.roles.executable { continue }
             var s = stat()
             let path = root.appendingPathComponent(file.path).path
             guard stat(path, &s) == 0, (s.st_mode & S_IFMT) == S_IFREG, UInt64(s.st_size) == file.bytes else {

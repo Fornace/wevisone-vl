@@ -57,10 +57,10 @@ differences; `WEVIS_PARITY_QUERIES=N` decodes the capture N times in one request
 `preprocessing_id: wevis-rgb8-bicubic-blockmajor-v1`, upstream provenance, the roles
 (`executable`, `weights`, `tokenizer`, `generation`, `metallib`, `decoder`) and every file with
 its `bytes`, `blake3` and public R2 `url`. The producer admits a release when the store name
-equals the directory name and every listed file has its listed size. It does not ask whether
-the store's copy of the executable can run: a sandboxed app starts the producer from its own
-bundle, and the copy its installer places in the store cannot be executed there. It computes no
-digest at start or per request. The BLAKE3 values are written once by
+equals the directory name and every listed file but the executable has its listed size. The
+running producer is the executable: a sandboxed app starts it from its own bundle and may not
+download one, so a store that such an app installed holds no copy. It computes no digest at
+start or per request. The BLAKE3 values are written once by
 `publish.sh` and checked once by the installer after a download. The same manifest is the
 fornace-models `sources.json` and Imagineer's distribution manifest. An idle or memory-pressure
 unload clears weights and caches; the next load admits the release again.
