@@ -132,7 +132,9 @@ normalize only across the supplied candidate set. Attempt 06 measured this tree 
 own presence forward on one real image, not against an independent model oracle. Whole generation
 and zero-generation masks never substitute SAM2/Mask2Alpha for the WeVis decoder.
 
-GPU admission reads the shared `/tmp/fornace-gpu.lock` as it is at that moment, for each
+GPU admission reads the shared GPU lock (`/tmp/fornace-gpu.lock`, or the absolute path in the
+environment variable `FORNACE_GPU_LOCK`, which a sandboxed app sets to its app group container)
+as it is at that moment, for each
 request, on that request's own thread, so a waiting request never holds up another. A free lock
 is taken for the request (`timing.gpu_lease: held`). A held lock whose file's first line is the
 pid or process group of the connected client (`LOCAL_PEERPID`) or of one of its ancestors lends

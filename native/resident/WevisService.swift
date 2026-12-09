@@ -228,6 +228,13 @@ final class WevisService: @unchecked Sendable {
 
     struct GPULease { let fd: Int32; let mode: String }
 
+    // The shared GPU lock: FORNACE_GPU_LOCK when it is an absolute path (a sandboxed app keeps
+    // its own in its app group container), otherwise /tmp/fornace-gpu.lock.
+    private static let gpuLockPath: String = {
+        if let path = ProcessInfo.processInfo.environment["FORNACE_GPU_LOCK"], path.hasPrefix("/") { return path }
+        return "/tmp/fornace-gpu.lock"
+    }()
+
     // GPU admission, outside the serial queue. In externally locked verification the lock
     // holder's recorded pid must be this process group, plus a held flock; a request cannot
     // grant itself GPU ownership. Otherwise every pass re-reads the lock as it is now:
@@ -240,8 +247,7 @@ final class WevisService: @unchecked Sendable {
     // A request never waits on a session that has ended or on the client that started this
     // process. The load at start (peer nil) only ever takes a free lock; nil means busy.
     private func gpuLease(_ op: WevisOperation, peer: Int32?, id: String = "") throws -> GPULease? {
-        let path = "/tmp/fornace-gpu.lock"
-        let fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o666)
+        let fd = open(Self.gpuLockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0o666)
         guard fd >= 0 else { throw WevisError("gpu_lock", String(cString: strerror(errno))) }
         if externalGPULock {
             if flock(fd, LOCK_EX | LOCK_NB) == 0 {

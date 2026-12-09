@@ -48,7 +48,8 @@ scripts/wevis.py photo.png --select "the red apple" --primitive matte --box 120,
 - A second producer on the same socket exits 0 (`WEVIS_ALREADY_SERVING`).
 - The producer exits after 900 idle seconds and unloads on memory pressure. The next request
   reloads it.
-- Requests execute one at a time. A request takes `/tmp/fornace-gpu.lock` when it is free,
+- Requests execute one at a time. A request takes `/tmp/fornace-gpu.lock` (or the absolute path in
+  `FORNACE_GPU_LOCK`) when it is free,
   runs under it when the lock file's first line is the pid or process group of the client
   or an ancestor (a timed run), and otherwise runs without it while at least 40 percent of
   memory is free. `timing.gpu_lease` reports `held`, `lent` or `shared`.
