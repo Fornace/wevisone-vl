@@ -106,9 +106,6 @@ struct WevisRelease {
             guard stat(path, &s) == 0, (s.st_mode & S_IFMT) == S_IFREG, UInt64(s.st_size) == file.bytes else {
                 throw WevisError("release", "\(file.path) is missing or not \(file.bytes) bytes")
             }
-            if file.executable == true, access(path, X_OK) != 0 {
-                throw WevisError("release", "\(file.path) is not executable")
-            }
         }
         let roles = manifest.roles
         for role in [roles.executable, roles.weights, roles.tokenizer, roles.generation, roles.metallib, roles.decoder] {
